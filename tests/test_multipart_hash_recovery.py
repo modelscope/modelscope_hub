@@ -7,8 +7,10 @@ import hashlib
 import importlib
 import io
 import json
+import os
 import socket
 import threading
+import time
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
@@ -22,15 +24,17 @@ import modelscope_hub._multipart_source as source_module
 import modelscope_hub._multipart_upload as multipart_module
 import modelscope_hub._upload as upload_module
 from modelscope_hub import HubApi, constants
+from modelscope_hub._legacy_api import _resolve_segment
 from modelscope_hub._multipart_config import MultipartSettings
 from modelscope_hub._multipart_control import UploadExecution
 from modelscope_hub._multipart_protocol import _ERROR_ROWS, MultipartError, MultipartPlan
 from modelscope_hub._multipart_source import RangeReader, UploadSource
-from modelscope_hub._multipart_state import UploadState
+from modelscope_hub._multipart_state import STALE_SECONDS, UploadState
 from modelscope_hub._multipart_upload import MultipartUploader
 from modelscope_hub._upload import BatchTracker, _stop_on_error
-from modelscope_hub.config import HubConfig
-from modelscope_hub.errors import StorageError
+from modelscope_hub.config import HubConfig, _write_private_text
+from modelscope_hub.errors import InvalidParameter, StorageError
+from modelscope_hub.utils._sha256_state import SHA256State
 from tests.test_sha256_prefix import resumed_digest
 
 PART = 100 * 1024
@@ -64,6 +68,7 @@ class Mirror:
         self.parts = []
         self.commits = []
         self.hook = None
+        self.omit_done = False  # pre.modelscope.cn omits existing objects instead of echoing them
         self.lock = threading.RLock()
         self.manifests = []
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -76,6 +81,8 @@ class Mirror:
         monkeypatch.setattr(upload_module, "UPLOAD_FAILED_FILE_MAX_RETRY_ROUNDS", 1)
         monkeypatch.setattr(multipart_module, "UPLOAD_BLOB_MAX_ATTEMPTS", 3)
         monkeypatch.setattr(multipart_module.random, "random", lambda: 0.0)
+        self.sleeps = []
+        monkeypatch.setattr(UploadExecution, "sleep", lambda execution, seconds: self.sleeps.append(seconds))
         original_manifest = multipart_module.HashManifest
 
         def manifest(*args, **kwargs):
@@ -147,6 +154,8 @@ class Mirror:
                 objects = []
                 for item in body["objects"]:
                     state = self.states[item["oid"]]
+                    if state["done"] and self.omit_done:
+                        continue
                     obj = {"oid": item["oid"], "size": item["size"], "actions": {}}
                     if not state["done"]:
                         obj["actions"]["upload"] = {
@@ -423,6 +432,19 @@ def test_existing_blob_without_pending_has_no_multipart_requests(mirror):
     assert not any(a in {"status", "init", "complete"} for a, *_ in mirror.requests)
 
 
+def test_existing_blob_omitted_by_batch_is_reused_without_multipart_requests(mirror):
+    # pre.modelscope.cn (2026-12-01) omits an already-present object from the batch
+    # response entirely instead of echoing it without actions; strict validation must
+    # read that as "already exists" rather than E9001.
+    data = payload()
+    mirror.add(data, done=True)
+    mirror.omit_done = True
+    result = mirror.api.upload_file("owner/repo", "model", data, "weights.bin", disable_tqdm=True)
+    assert not mirror.parts and not mirror.manifests
+    assert not any(a in {"status", "init", "complete"} for a, *_ in mirror.requests)
+    assert result and mirror.commits
+
+
 @pytest.mark.parametrize(
     "name,status",
     [("AUTHENTICATION_REQUIRED", 401), ("REPOSITORY_UNAVAILABLE", 403), (None, 404), ("FEATURE_UNAVAILABLE", 400)],
@@ -480,12 +502,12 @@ def test_corrupt_prefix_cannot_send_part(mirror, monkeypatch):
     data = payload()
     mirror.add(data, uploaded={1})
 
-    class Corrupt(source_module.SHA256State):
+    class Corrupt(SHA256State):
         def export_state(self):
             self._h[0] ^= 1
             return super().export_state()
 
-    monkeypatch.setattr(source_module, "SHA256State", Corrupt)
+    monkeypatch.setattr(source_module, "prefix_state_factory", Corrupt)
     with pytest.raises(MultipartError):
         mirror.api.upload_file("owner/repo", "model", data, "weights.bin", disable_tqdm=True)
     assert not mirror.parts and not mirror.commits
@@ -687,3 +709,320 @@ def test_all_local_modules_and_upload_shims_import_offline(mirror, monkeypatch):
         module = importlib.import_module(name)
         assert Path(module.__file__).resolve().is_relative_to(shim_root)
     print(f"Imported {len(imported)} local modules and 3 local shims; optional missing: {optional_missing}")
+
+
+# --- Phase B: settle barrier, auto fallback, Retry-After cap ---------------
+
+
+def timed_out(request):
+    raise requests.Timeout("Offline complete read timeout")
+
+
+def test_complete_timeout_settles_to_completed_without_resend(mirror):
+    data = payload()
+    sha = mirror.add(data, initialized=False)
+    flags = set()
+
+    def hook(request, action, number, oid):
+        if action == "complete" and not flags:
+            flags.add("timeout")
+            return timed_out(request)
+        if action == "status" and "timeout" in flags:
+            # The server finished assembling some time after the client gave up.
+            if len(flags) == 1:
+                flags.add("poll")
+                return None
+            mirror.states[sha]["done"] = True
+        return None
+
+    mirror.hook = hook
+    execution, uploader, url = mirror.uploader(sha)
+    with execution:
+        result = uploader.run(url)
+    assert result.ready and result.completed_via_status
+    actions = [a for a, *_ in mirror.requests]
+    assert actions.count("complete") == 1 and actions.count("init") == 1
+    assert actions[actions.index("complete") + 1 :] == ["status", "status"]
+    assert mirror.sleeps == [execution.settings.settle_seconds] * 2
+
+
+def test_complete_resends_only_after_status_stops_changing(mirror):
+    sha = mirror.add(payload())
+    mirror.hook = lambda request, action, number, oid: timed_out(request) if action == "complete" else None
+    execution, uploader, url = mirror.uploader(sha)
+    # A second uncertain complete exhausts the recovery rounds; the saved state
+    # keeps last_action=complete so a rerun only has to poll status.
+    with execution, pytest.raises(MultipartError, match="budget"):
+        uploader.run(url)
+    actions = [a for a, *_ in mirror.requests]
+    assert actions.count("complete") == 2
+    assert actions[actions.index("complete") :] == ["complete", "status", "status", "status", "complete"]
+    assert mirror.sleeps == [execution.settings.settle_seconds] * 3
+    assert uploader.state.last_action == "complete"
+
+
+def test_complete_resend_after_settle_succeeds(mirror):
+    sha = mirror.add(payload())
+    flags = []
+
+    def hook(request, action, number, oid):
+        if action == "complete":
+            flags.append(1)
+            if len(flags) == 1:
+                return timed_out(request)
+        return None
+
+    mirror.hook = hook
+    execution, uploader, url = mirror.uploader(sha)
+    with execution:
+        assert uploader.run(url).ready
+    actions = [a for a, *_ in mirror.requests]
+    assert actions.count("complete") == 2
+    assert actions[actions.index("complete") + 1 : actions.index("complete", actions.index("complete") + 1)] == [
+        "status",
+        "status",
+        "status",
+    ]
+
+
+def test_settled_upload_with_missing_parts_resends_parts_first(mirror):
+    sha = mirror.add(payload())
+    flags = set()
+
+    def hook(request, action, number, oid):
+        # The Mirror loses part 3 while the client's complete times out.
+        if action == "complete" and not flags:
+            flags.add(1)
+            mirror.states[sha]["uploaded"].discard(3)
+            return timed_out(request)
+        return None
+
+    mirror.hook = hook
+    execution, uploader, url = mirror.uploader(sha)
+    with execution:
+        assert uploader.run(url).ready
+    actions = [a for a, *_ in mirror.requests]
+    first, second = actions.index("complete"), actions.index("complete", actions.index("complete") + 1)
+    assert actions.count("complete") == 2 and actions[first + 1 : second] == [
+        "status",
+        "status",
+        "status",
+        "part",
+        "status",
+    ]
+
+
+def test_upload_vanishing_during_settle_never_reinitializes(mirror):
+    sha = mirror.add(payload())
+    flags = set()
+
+    def hook(request, action, number, oid):
+        if action == "complete" and not flags:
+            flags.add("complete")
+            return fault(request, "UPSTREAM_FAILURE", action, status=503)
+        if action == "status" and "complete" in flags:
+            return fault(request, "UPLOAD_NOT_FOUND", action, status=404)
+        return None
+
+    mirror.hook = hook
+    execution, uploader, url = mirror.uploader(sha)
+    with execution, pytest.raises(MultipartError, match="uncertain complete"):
+        uploader.run(url)
+    actions = [a for a, *_ in mirror.requests]
+    assert "init" not in actions and actions[-1] == "status" and actions.count("complete") == 1
+    assert uploader.state.last_action == "complete"
+
+
+def test_settle_budget_exhaustion_leaves_a_resumable_completion(mirror):
+    sha = mirror.add(payload())
+    mirror.hook = lambda request, action, number, oid: timed_out(request) if action == "complete" else None
+    execution, uploader, url = mirror.uploader(sha, cache=True)
+    object.__setattr__(execution.settings, "recovery_actions", 2)
+    with execution:
+        with pytest.raises(MultipartError, match="budget"):
+            uploader.run(url)
+        assert uploader.state.last_action == "complete" and not uploader.state.ready
+        assert uploader.store.pending() is not None
+        # A rerun after the server finished only needs status.
+        mirror.states[sha]["done"] = True
+        mirror.hook = None
+        assert uploader.run(url).completed_via_status
+    assert [a for a, *_ in mirror.requests[-1:]] == ["status"]
+
+
+def test_auto_mode_falls_back_to_ordinary_put_before_any_part(mirror, monkeypatch):
+    monkeypatch.setattr(constants, "UPLOAD_MULTIPART_MODE", "auto")
+    data = payload()
+    sha = mirror.add(data)
+    mirror.hook = lambda request, action, number, oid: (
+        fault(request, "FEATURE_UNAVAILABLE", action, status=400) if action in {"status", "init"} else None
+    )
+    mirror.api.upload_file("owner/repo", "model", data, "weights.bin", disable_tqdm=True)
+    actions = [a for a, _, r, _ in mirror.requests if "/blobs/" in r.url]
+    assert actions == ["status", ""]
+    assert not mirror.parts and mirror.states[sha]["done"]
+    assert mirror.commits[0]["sha256"] == sha
+
+
+def test_auto_mode_never_falls_back_after_a_part_was_sent(mirror, monkeypatch):
+    monkeypatch.setattr(constants, "UPLOAD_MULTIPART_MODE", "auto")
+    mirror.add(payload())
+    mirror.hook = lambda request, action, number, oid: (
+        fault(request, "FEATURE_UNAVAILABLE", action, number, status=400) if action == "part" else None
+    )
+    with pytest.raises(MultipartError) as caught:
+        mirror.api.upload_file("owner/repo", "model", payload(), "weights.bin", disable_tqdm=True)
+    assert caught.value.recovery_handled and not mirror.commits
+    assert [a for a, _, r, _ in mirror.requests if "/blobs/" in r.url] == ["status", "part"]
+
+
+def test_completion_only_resume_never_falls_back(mirror, monkeypatch):
+    monkeypatch.setattr(constants, "UPLOAD_MULTIPART_MODE", "auto")
+    sha = mirror.add(payload(), uploaded={1, 2, 3})
+    mirror.hook = lambda request, action, number, oid: fault(request, "FEATURE_UNAVAILABLE", action, status=400)
+    execution, uploader, url = mirror.uploader(sha, cache=True)
+    with uploader.store.lease(url, execution.check):
+        uploader.store.save(UploadState(url, "opaque-token", PART, last_action="complete"))
+    with execution, pytest.raises(MultipartError):
+        uploader.run(None)
+    assert [a for a, *_ in mirror.requests] == ["status"]
+
+
+def test_retry_after_is_capped_at_the_configured_limit(mirror):
+    sha = mirror.add(payload())
+    flags = set()
+
+    def hook(request, action, number, oid):
+        if action == "status" and not flags:
+            flags.add(1)
+            result = fault(request, "CAPACITY_LIMIT", action, status=429)
+            result.headers["Retry-After"] = "120"
+            return result
+        return None
+
+    mirror.hook = hook
+    execution, uploader, url = mirror.uploader(sha)
+    with execution:
+        assert uploader.run(url).ready
+    assert mirror.sleeps[0] == 60 and len(mirror.sleeps) == 1
+    assert [a for a, *_ in mirror.requests][:2] == ["status", "status"]
+
+
+def test_control_requests_use_the_multipart_read_timeout(mirror, monkeypatch):
+    monkeypatch.setattr(constants, "UPLOAD_MULTIPART_CONTROL_READ_TIMEOUT_SECONDS", 120)
+    sha = mirror.add(payload())
+    execution, uploader, url = mirror.uploader(sha)
+    with execution:
+        uploader.run(url)
+    for action, _, _, kwargs in mirror.requests:
+        if action == "part":
+            assert kwargs["timeout"] == (
+                multipart_module.UPLOAD_BLOB_CONNECT_TIMEOUT_SECONDS,
+                multipart_module.UPLOAD_BLOB_READ_TIMEOUT_SECONDS,
+            )
+        elif action:
+            assert kwargs["timeout"] == (constants.API_CONNECT_TIMEOUT, 120)
+
+
+# ---------------------------------------------------------------------------
+# Phase D: per-call mode override, repo types, state pruning, wire progress
+# ---------------------------------------------------------------------------
+def test_load_override_wins_over_environment(mirror, monkeypatch):
+    endpoint = mirror.api.legacy.endpoint
+    monkeypatch.setattr(constants, "UPLOAD_MULTIPART_MODE", "off")
+    assert MultipartSettings.load(endpoint).mode == "off"
+    assert MultipartSettings.load(endpoint, override=" Required ").mode == "required"
+    monkeypatch.setattr(constants, "UPLOAD_MULTIPART_MODE", "required")
+    assert MultipartSettings.load(endpoint, override="auto").mode == "auto"
+    assert MultipartSettings.load(endpoint, override=None).mode == "required"
+    for bad in ("maybe", "", 1):
+        with pytest.raises(InvalidParameter, match="multipart must be off, auto or required"):
+            MultipartSettings.load(endpoint, override=bad)
+
+
+def test_candidate_covers_every_multipart_repo_type(mirror):
+    settings = MultipartSettings.load(mirror.api.legacy.endpoint)
+    for repo_type in ("model", "dataset", "studio", "skill", "agent"):
+        assert settings.candidate(repo_type, 10, b"x")
+        assert _resolve_segment(repo_type) == f"{repo_type}s"
+    assert not settings.candidate("mcp", 10, b"x")
+    assert _resolve_segment("studio") == "studios"
+
+
+def test_upload_manager_multipart_kwarg_overrides_environment(mirror, monkeypatch):
+    data = payload()
+    sha = mirror.add(data)
+    monkeypatch.setattr(constants, "UPLOAD_MULTIPART_MODE", "off")
+    mirror.api.uploader.upload_file("owner/repo", "model", data, "weights.bin", disable_tqdm=True, multipart="required")
+    actions = [a for a, _, r, _ in mirror.requests if "/blobs/" in r.url]
+    assert actions[0] == "status" and actions[-1] == "complete" and mirror.parts
+    monkeypatch.setattr(constants, "UPLOAD_MULTIPART_MODE", "required")
+    mirror.requests.clear()
+    mirror.states[sha]["done"] = False
+    mirror.api.uploader.upload_file("owner/repo", "model", data, "weights.bin", disable_tqdm=True, multipart="off")
+    assert [a for a, _, r, _ in mirror.requests if "/blobs/" in r.url] == [""]
+    before = len(mirror.requests)
+    with pytest.raises(InvalidParameter, match="multipart must be off, auto or required"):
+        mirror.api.uploader.upload_file("owner/repo", "model", data, "weights.bin", multipart="maybe")
+    assert len(mirror.requests) == before
+
+
+def _write_state(store, url, state, *, age=0):
+    path = store._target(url)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    body = {"version": 1, "binding": store.binding, "state": dict(vars(state))}
+    _write_private_text(path, json.dumps(body, separators=(",", ":")))
+    if age:
+        old = time.time() - age
+        os.utime(path, (old, old))
+    return path
+
+
+def test_state_prune_drops_finished_and_stale_hints(mirror):
+    sha = mirror.add(payload())
+    execution, uploader, url = mirror.uploader(sha, cache=True)
+    store = uploader.store
+    with execution:
+        assert uploader.run(url).ready
+        finished = store._target(url)
+        assert finished.exists()
+        base = f"https://example.test/api/v1/repos/models/owner/repo/blobs/{sha}/"
+        stale = [
+            _write_state(store, base + str(index), UploadState(base + str(index), "t", PART), age=STALE_SECONDS + 60)
+            for index in range(20)
+        ]
+        fresh = _write_state(store, base + "99", UploadState(base + "99", "fresh", PART, last_action="complete"))
+        # Twenty stale hints would exceed the 16-target limit; pruning runs first.
+        pending = store.pending()
+        assert pending is not None and pending.token == "fresh"
+        assert not finished.exists() and not any(path.exists() for path in stale) and fresh.exists()
+        # A finished hint for the leased target is removed on entry as well.
+        other = _write_state(store, base + "98", UploadState(base + "98", "t", PART, ready=True))
+        with store.lease(base + "98", execution.check):
+            assert not other.exists()
+        # The leased target's directory is recreated for its lock; only the hint is gone.
+        assert other.parent.is_dir() and not other.exists()
+
+
+def test_folder_progress_reports_wire_bytes_per_part(mirror, tmp_path):
+    data = payload()
+    sha = mirror.add(data)
+    path = tmp_path / "inputs"
+    path.mkdir()
+    (path / "weights.bin").write_bytes(data)
+    events = []
+    mirror.api.upload_folder(
+        "owner/repo",
+        "model",
+        path,
+        use_cache=False,
+        max_workers=1,
+        disable_tqdm=True,
+        progress_callback=events.append,
+    )
+    wire = [event for event in events if event["event"] == "wire"]
+    assert len(wire) >= 3 and {event["file"] for event in wire} == {"weights.bin"}
+    assert all(event["repo_id"] == "owner/repo" for event in wire)
+    assert sum(event["bytes"] for event in wire) == len(data)
+    assert [n for oid, n, _ in mirror.parts if oid == sha] == [1, 2, 3]
+    assert any(event["event"] == "batch_committed" for event in events)

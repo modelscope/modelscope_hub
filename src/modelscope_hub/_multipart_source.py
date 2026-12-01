@@ -7,19 +7,27 @@ import os
 import stat
 from array import array
 from bisect import bisect_left
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
 from ._multipart_control import UploadExecution
 from ._multipart_protocol import MultipartError, MultipartPlan
-from .utils._sha256_state import SHA256State, prefix_header
+from .utils._sha256_state import OpenSSLSHA256State, SHA256State, prefix_header, select_sha256_engine
 
 
 def _integrity(message: str) -> MultipartError:
     error = MultipartError(message)
     error.error_code = "E2020"
     return error
+
+
+def _engine_state() -> SHA256State | OpenSSLSHA256State:
+    return select_sha256_engine()[0]()
+
+
+#: Seam for tests: returns a fresh prefix-state hasher for HashManifest scans.
+prefix_state_factory: Callable[[], Any] = _engine_state
 
 
 class UploadSource:
@@ -46,9 +54,11 @@ class UploadSource:
             if current != self.identity or current[2] != self.size:
                 raise _integrity("Multipart source changed; the original upload cannot continue.")
 
-    def reader(self, offset: int, length: int, expected: bytes | None) -> RangeReader:
+    def reader(
+        self, offset: int, length: int, expected: bytes | None, on_progress: Callable[[int], None] | None = None
+    ) -> RangeReader:
         self.verify()
-        return RangeReader(self, offset, length, expected)
+        return RangeReader(self, offset, length, expected, on_progress)
 
     def verify_content(self, execution: UploadExecution) -> None:
         with execution.scanner_slot(), self.reader(0, self.size, None) as stream:
@@ -60,13 +70,21 @@ class UploadSource:
 
 
 class RangeReader:
-    def __init__(self, source: UploadSource, offset: int, length: int, expected: bytes | None) -> None:
+    def __init__(
+        self,
+        source: UploadSource,
+        offset: int,
+        length: int,
+        expected: bytes | None,
+        on_progress: Callable[[int], None] | None = None,
+    ) -> None:
         if offset < 0 or length < 0 or offset + length > source.size:
             raise _integrity("Invalid upload source range.")
         self.source = source
         self.offset = offset
         self.length = length
         self.expected = expected
+        self.on_progress = on_progress
         self.bytes_read = 0
         self.hasher = hashlib.sha256()
         self._stream: Any = None
@@ -100,6 +118,8 @@ class RangeReader:
             raise _integrity("Multipart source ended before the requested range.")
         self.bytes_read += len(chunk)
         self.hasher.update(chunk)
+        if self.on_progress is not None:
+            self.on_progress(len(chunk))
         return chunk
 
     def verify(self) -> None:
@@ -143,7 +163,7 @@ class HashManifest:
         self.words: array = array("I")
         self.digests = bytearray()
         prefix_end = (self._parts[-1] - 1) * plan.part_size
-        state = SHA256State()
+        state = prefix_state_factory()
         with execution.scanner_slot(), source.reader(0, source.size, None) as stream:
             for number in range(1, plan.total_parts + 1):
                 execution.check()

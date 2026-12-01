@@ -2,22 +2,31 @@
 
 from __future__ import annotations
 
+import logging
 import random
 import threading
+import time
 from bisect import bisect_left
+from collections.abc import Callable
 from concurrent.futures import Future, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from ._multipart_config import action_url
+from ._multipart_config import MultipartKind, MultipartTarget, action_url
 from ._multipart_control import UploadExecution
-from ._multipart_protocol import MultipartError, MultipartFaultError, MultipartPlan, parse_response, terminal
+from ._multipart_protocol import (
+    MultipartError,
+    MultipartFallbackError,
+    MultipartFaultError,
+    MultipartPlan,
+    parse_response,
+    terminal,
+)
 from ._multipart_source import HashManifest, RangeReader, UploadSource
 from ._multipart_state import StateStore, UploadState
 from .constants import (
     API_CONNECT_TIMEOUT,
-    API_TIMEOUT,
     UPLOAD_BLOB_CONNECT_TIMEOUT_SECONDS,
     UPLOAD_BLOB_MAX_ATTEMPTS,
     UPLOAD_BLOB_READ_TIMEOUT_SECONDS,
@@ -25,6 +34,9 @@ from .constants import (
     UPLOAD_BLOB_RETRY_MAX_DELAY_SECONDS,
 )
 from .errors import HubError, NetworkError, RequestTimeoutError
+from .utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -35,6 +47,14 @@ class BlobTransferResult:
     bytes_read: int
     part_requests: int
     completed_via_status: bool
+
+
+def _business_code(response: Any) -> Any:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body.get("Code") if isinstance(body, dict) else None
 
 
 class MultipartUploader:
@@ -50,13 +70,21 @@ class MultipartUploader:
         sha256: str,
         size: int,
         data: str | Path | bytes,
+        kind: MultipartKind = "repo_blob",
+        on_wire: Callable[[int], None] | None = None,
     ) -> None:
+        if kind not in {"repo_blob", "aigc_weights"}:
+            raise MultipartError("Unsupported multipart target kind.")
         self.execution = execution
         self.settings = execution.settings
+        self.on_wire = on_wire
         self.repo_id = repo_id
         self.repo_type = repo_type
         self.sha256 = sha256
         self.size = size
+        self.kind = kind
+        # The URL is bound per run: a batch href, or a saved completion's URL.
+        self.target = MultipartTarget(kind, "", repo_id, repo_type, sha256, size)
         self._data = data
         self.source: UploadSource
         self.store = StateStore(
@@ -86,13 +114,16 @@ class MultipartUploader:
         self._token_refreshes = 0
         self._rounds = 0
         self._actions = 0
+        self._settle_polls = 0
+        self._settle_snapshot: frozenset[int] | None = None
+        self._settling = False
 
     def _pause(self, attempt: int, fault: MultipartFaultError | None = None) -> None:
         requested = fault.retry_after if fault is not None else None
-        if requested is not None and requested > self.settings.retry_after:
-            raise MultipartError("Server Retry-After exceeds the configured multipart wait limit.") from fault
+        # A long Retry-After is honored up to the configured cap; the request is
+        # then retried instead of failing the whole blob.
         delay = (
-            requested
+            min(requested, self.settings.retry_after)
             if requested is not None
             else min(
                 UPLOAD_BLOB_RETRY_BACKOFF_BASE_SECONDS ** max(0, attempt - 1),
@@ -113,10 +144,12 @@ class MultipartUploader:
         params = {"part_size": self.settings.part_size} if action == "init" and self.settings.part_size else {}
         if number is not None:
             params["part_number"] = number
-        url = action_url(self.state.url, action, **params)
+        url = action_url(self.target, action, **params)
         headers = {"Content-Length": "0"}
         data: Any = b""
-        timeout = (API_CONNECT_TIMEOUT, API_TIMEOUT)
+        # Control actions run server-side work with a 240s budget; give them a
+        # matching read timeout instead of the generic API one.
+        timeout = (API_CONNECT_TIMEOUT, self.settings.control_read_timeout)
         reader: RangeReader | None = None
         part: tuple[int, HashManifest] | None = None
         if action == "part":
@@ -142,10 +175,12 @@ class MultipartUploader:
                         (number - 1) * self._plan.part_size,
                         self._plan.length(number),
                         manifest.digest(number),
+                        self.on_wire,
                     )
                     data = reader
                     with self._metrics_lock:
                         self.part_requests += 1
+                started = time.monotonic()
                 response = self.execution.client._multipart_request(
                     self.execution.session(),
                     url,
@@ -156,7 +191,18 @@ class MultipartUploader:
                 )
                 if reader is not None:
                     reader.verify()
-                result = parse_response(response, action, self.sha256, self.size)
+                if logger.isEnabledFor(logging.DEBUG):
+                    # Tokens never reach the log: action, part and outcome only.
+                    logger.debug(
+                        "multipart action=%s part=%s http=%s code=%s request_id=%s elapsed=%.2f",
+                        action,
+                        number,
+                        response.status_code,
+                        _business_code(response),
+                        response.headers.get("RequestId") or response.headers.get("X-Request-Id"),
+                        time.monotonic() - started,
+                    )
+                result = parse_response(response, action, self.sha256, self.size, kind=self.kind)
                 if action == "part" and (
                     result is None
                     or result.token != token
@@ -220,7 +266,8 @@ class MultipartUploader:
             changed = True
         self.state.token = plan.token
         self.state.part_size = plan.part_size
-        self.state.last_action = "init" if explicit_init else "status"
+        # Settling polls follow a sent complete; keep the completion-only resume marker.
+        self.state.last_action = "init" if explicit_init else ("complete" if self._settling else "status")
         self.state.ready = False
         if explicit_init or (self.manifest is not None and not self.manifest.matches(self.source, plan)):
             self.manifest = None
@@ -234,7 +281,8 @@ class MultipartUploader:
             self._adopt(plan)
         return plan
 
-    def _initialize(self) -> MultipartPlan:
+    def _initialize(self) -> MultipartPlan | None:
+        """Admit a new session; ``None`` means the server already holds the object."""
         if self._initializations >= 1 + self.settings.reinitializations:
             raise MultipartError("Multipart reinitialization budget was exhausted.")
         self._initializations += 1
@@ -243,10 +291,9 @@ class MultipartUploader:
         for attempt in range(1, UPLOAD_BLOB_MAX_ATTEMPTS + 1):
             try:
                 plan = self._send("init", "")
-                if plan is None:
-                    raise MultipartError("Multipart init did not return an upload plan.")
                 # Persist an admitted init's token before observing cancellation.
-                self._adopt(plan, explicit_init=True)
+                if plan is not None:
+                    self._adopt(plan, explicit_init=True)
                 return plan
             except MultipartFaultError as fault:
                 if fault.name != "CAPACITY_LIMIT" or attempt == UPLOAD_BLOB_MAX_ATTEMPTS:
@@ -361,14 +408,54 @@ class MultipartUploader:
             self.execution.check()
             raise first_error
 
-    def _recovery_budget(self) -> None:
-        self._rounds += 1
+    def _recovery_budget(self, *, new_round: bool = True) -> None:
+        self._rounds += int(new_round)
         self._actions += 1
         if self._rounds > self.settings.recovery_rounds or self._actions > self.settings.recovery_actions:
             raise MultipartError("Multipart recovery budget was exhausted; rerun to resume manually.")
 
+    def _settle(self) -> str:
+        """Poll status after an uncertain complete; only a settled server may see another complete."""
+        self._recovery_budget(new_round=self._settle_snapshot is None)
+        self.execution.sleep(self.settings.settle_seconds)
+        plan = self._query(self.state.token)
+        if plan is None:
+            return "ready"
+        snapshot = frozenset(plan.uploaded)
+        if snapshot != self._settle_snapshot:
+            self._settle_snapshot, self._settle_polls = snapshot, 0
+            return "settle"
+        self._settle_polls += 1
+        if self._settle_polls < 2:
+            return "settle"
+        self._settle_snapshot, self._settle_polls = None, 0
+        work = (set(range(1, self._plan.total_parts + 1)) - snapshot) | set(self.state.dirty)
+        # The server stopped changing while still reporting an upload: missing
+        # parts are re-sent first, a complete one gets its complete again.
+        return "plan" if work else "complete"
+
     def _recover(self, fault: MultipartFaultError) -> str:
         name = fault.name
+        logger.info(
+            "multipart %s (%s) round=%d; recovery=%s",
+            name,
+            fault.error_code,
+            self._rounds + 1,
+            fault.recovery,
+        )
+        if name == "FEATURE_UNAVAILABLE":
+            # Only auto mode before any part existed may switch to the ordinary
+            # PUT, and only through the caller that owns the batch href.
+            if (
+                self.settings.mode == "auto"
+                and self._allow_init
+                and self.part_requests == 0
+                and self._initializations == 0
+            ):
+                raise MultipartFallbackError(
+                    "Multipart is unavailable; the ordinary blob upload is used instead."
+                ) from fault
+            raise fault
         if name == "UPLOAD_NOT_FOUND" and self._initializations == 0:
             if not self._allow_init:
                 raise MultipartError("The pending completion is gone but batch reported an existing blob.") from fault
@@ -422,10 +509,12 @@ class MultipartUploader:
             via_status,
         )
 
-    def run(self, upload_url: str | None) -> BlobTransferResult:
+    def run(
+        self, upload_url: str | None, *, entry: Literal["status", "status_tokenless"] = "status"
+    ) -> BlobTransferResult:
         """Upload or finish one blob; expected failures leave only as private terminals."""
         try:
-            return self._run(upload_url)
+            return self._run(upload_url, entry)
         except MultipartError:
             raise
         except (HubError, OSError) as error:
@@ -445,24 +534,32 @@ class MultipartUploader:
         self.manifest = replacement
         return replacement
 
-    def _run(self, upload_url: str | None) -> BlobTransferResult:
+    def _run(self, upload_url: str | None, entry: Literal["status", "status_tokenless"]) -> BlobTransferResult:
         self._allow_init = upload_url is not None
         pending = self.store.pending() if upload_url is None else None
         if upload_url is None and pending is None:
             return BlobTransferResult(True, True, 0, 0, 0, True)
         self.source = UploadSource(self._data, self.size, self.sha256, self.settings.chunk_size)
         target = upload_url or (pending.url if pending is not None else "")
-        self.settings.validate_target(target, self.repo_id, self.repo_type, self.sha256, self.size)
+        self.target = replace(self.target, url=target)
+        self.settings.validate_target(self.target)
         with self.store.lease(target, self.execution.check) as saved:
             if saved is not None and saved.url != target:
                 raise MultipartError("Multipart recovery target does not match its local binding.")
             self.state = saved or UploadState(target)
             self.state.url = target
-            stage = "status"
+            # A tokenless status discovers an existing session without re-creating one.
+            stage = "refresh" if entry == "status_tokenless" else "status"
             while True:
                 self.execution.check()
                 try:
-                    if stage == "status":
+                    if stage == "settle":
+                        outcome = self._settle()
+                        if outcome == "ready":
+                            return self._ready(via_status=True)
+                        stage = outcome
+                        self._settling = stage == "settle"
+                    elif stage == "status":
                         plan = self._query(self.state.token)
                         if plan is None:
                             return self._ready(via_status=True)
@@ -473,7 +570,8 @@ class MultipartUploader:
                             return self._ready(via_status=True)
                         stage = "plan"
                     elif stage == "init":
-                        self._initialize()
+                        if self._initialize() is None:
+                            return self._ready(via_status=True)
                         stage = "plan"
                     elif stage == "complete":
                         self.source.verify()
@@ -493,7 +591,24 @@ class MultipartUploader:
                         self._upload_parts(work, manifest)
                         stage = "status"
                 except MultipartFaultError as fault:
+                    if stage in {"complete", "settle"} and fault.name in {"UPSTREAM_FAILURE", "UPLOAD_CONFLICT"}:
+                        # The server may still be assembling; never send another
+                        # complete or init until status settles.
+                        stage = "settle"
+                        self._settling = True
+                        continue
                     stage = self._recover(fault)
+                    if stage == "init" and self._settling:
+                        raise MultipartError(
+                            "The upload vanished after an uncertain complete; rerun to resume manually."
+                        ) from fault
+                    self._settling = stage == "settle"
                 except (NetworkError, RequestTimeoutError):
                     self._recovery_budget()
-                    stage = "refresh" if stage == "init" else "status"
+                    if stage == "complete":
+                        stage = "settle"
+                        self._settling = True
+                    elif stage == "init":
+                        stage = "refresh"
+                    elif stage != "settle":
+                        stage = "status"

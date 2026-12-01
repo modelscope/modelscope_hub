@@ -6,10 +6,13 @@ import base64
 import errno
 import hashlib
 import json
+import logging
 import os
 import random
 import socket
 import tempfile
+import time
+import warnings
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,12 +21,13 @@ from unittest.mock import patch
 import pytest
 
 import modelscope_hub._multipart_source as source_module
+import modelscope_hub.utils._sha256_state as sha_state
 from modelscope_hub._legacy_api import LegacyClient
 from modelscope_hub._multipart_config import MultipartSettings
 from modelscope_hub._multipart_control import UploadExecution
 from modelscope_hub._multipart_protocol import MultipartError, MultipartPlan
 from modelscope_hub._multipart_source import HashManifest, RangeReader, UploadSource
-from modelscope_hub.utils._sha256_state import SHA256State, prefix_header
+from modelscope_hub.utils._sha256_state import OpenSSLSHA256State, SHA256State, prefix_header
 
 
 def run_offline_tests(arguments: list[str]) -> int:
@@ -144,7 +148,7 @@ def test_sparse_manifest_and_exact_work(execution, tmp_path, monkeypatch, parts,
         counts["hashers"] += 1
         return original_sha(*args, **kwargs)
 
-    monkeypatch.setattr(source_module, "SHA256State", CountingState)
+    monkeypatch.setattr(source_module, "prefix_state_factory", CountingState)
     monkeypatch.setattr(RangeReader, "read", read)
     monkeypatch.setattr(source, "reader", reader)
     monkeypatch.setattr(source_module.hashlib, "sha256", sha)
@@ -193,7 +197,7 @@ def test_corrupt_prefix_fails_cross_check(execution, monkeypatch):
             super().update(data)
             self._h[0] ^= 1
 
-    monkeypatch.setattr(source_module, "SHA256State", CorruptState)
+    monkeypatch.setattr(source_module, "prefix_state_factory", CorruptState)
     with pytest.raises(MultipartError, match="prefix"):
         HashManifest(source, plan, execution, required_parts=[2])
 
@@ -296,3 +300,171 @@ def test_scanner_cancelled_before_read(monkeypatch):
     monkeypatch.setattr(source, "reader", lambda *args: pytest.fail("Cancelled scanner read source"))
     with pytest.raises(MultipartError):
         HashManifest(source, plan, execution)
+
+
+def _warning_records(monkeypatch, name="modelscope_hub.utils._sha256_state"):
+    """The SDK root logger stops propagation, so capture on the module logger itself."""
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    logger = logging.getLogger(name)
+    monkeypatch.setattr(logger, "handlers", [*logger.handlers, handler])
+    monkeypatch.setattr(logger, "level", logging.WARNING)
+    return records
+
+
+# --- Native libcrypto prefix engine -----------------------------------------
+
+# Mirror spec (2026-10-22) section 10: one example file (20983865 bytes,
+# 4194304-byte parts) with the X-Oss-Hash-Ctx of every part start. The example
+# bytes are not published, so only the structural fields and the part-1 IV are
+# reproducible here.
+DOC_CTX_VECTORS = (
+    "eyJoYXNoX3R5cGUiOiAic2hhMjU2IiwgIk5sIjogIjAiLCAiTmgiOiAiMCIsICJudW0iOiAiMCIsICJtZF9sZW4iOiAiMzIiLCAiaDAiOiAiMTc3OTAzMzcwMyIsICJoMSI6ICIzMTQ0MTM0Mjc3IiwgImgyIjogIjEwMTM5MDQyNDIiLCAiaDMiOiAiMjc3MzQ4MDc2MiIsICJoNCI6ICIxMzU5ODkzMTE5IiwgImg1IjogIjI2MDA4MjI5MjQiLCAiaDYiOiAiNTI4NzM0NjM1IiwgImg3IjogIjE1NDE0NTkyMjUifQ==",
+    "eyJoYXNoX3R5cGUiOiAic2hhMjU2IiwgIk5sIjogIjMzNTU0NDMyIiwgIk5oIjogIjAiLCAibnVtIjogIjAiLCAibWRfbGVuIjogIjMyIiwgImgwIjogIjM4Mzk2MDExNTQiLCAiaDEiOiAiMjQ2MzgyODQ0OCIsICJoMiI6ICIxNjEwMDY0MzA5IiwgImgzIjogIjEwMzQ4MTk4ODciLCAiaDQiOiAiMzYyNDczNDc5OSIsICJoNSI6ICI2MTMyMTQzNzkiLCAiaDYiOiAiMjc5MzkyMDE4MCIsICJoNyI6ICIyNTYwNzYwOTkifQ==",
+    "eyJoYXNoX3R5cGUiOiAic2hhMjU2IiwgIk5sIjogIjY3MTA4ODY0IiwgIk5oIjogIjAiLCAibnVtIjogIjAiLCAibWRfbGVuIjogIjMyIiwgImgwIjogIjE4OTE2NTEyODMiLCAiaDEiOiAiNDEzNTg5NjIzOSIsICJoMiI6ICIyOTM2ODMxMDcwIiwgImgzIjogIjEyMTE5MTY0MjkiLCAiaDQiOiAiNDIyMTk1NTgxMiIsICJoNSI6ICIyNzI3MjY4NzM0IiwgImg2IjogIjM2NTAyNDEzNDIiLCAiaDciOiAiMjc1MzM2Njk1NCJ9",
+    "eyJoYXNoX3R5cGUiOiAic2hhMjU2IiwgIk5sIjogIjEwMDY2MzI5NiIsICJOaCI6ICIwIiwgIm51bSI6ICIwIiwgIm1kX2xlbiI6ICIzMiIsICJoMCI6ICIyODgxODcyNjI5IiwgImgxIjogIjEwNTQ2MjgwODQiLCAiaDIiOiAiMzQ0MjAyOTI5OCIsICJoMyI6ICIxNTc2MDI1Mjc2IiwgImg0IjogIjMzNzQ0OTQyMTUiLCAiaDUiOiAiMTI2NDk5OTU1NCIsICJoNiI6ICIxODU4ODM5NTQ1IiwgImg3IjogIjM1Nzc3OTI0MTMifQ==",
+    "eyJoYXNoX3R5cGUiOiAic2hhMjU2IiwgIk5sIjogIjEzNDIxNzcyOCIsICJOaCI6ICIwIiwgIm51bSI6ICIwIiwgIm1kX2xlbiI6ICIzMiIsICJoMCI6ICI0MDg0MjMwNTAiLCAiaDEiOiAiMjc0ODA3ODQ1OSIsICJoMiI6ICIxMzk0MjAwOTk4IiwgImgzIjogIjIwNDI4MDc0NDgiLCAiaDQiOiAiMjUyNzE1NjMwMiIsICJoNSI6ICIxMjM4MjAxNzY3IiwgImg2IjogIjMwOTY2Nzc5OTYiLCAiaDciOiAiMTU2NTYwMjA1NyJ9",
+    "eyJoYXNoX3R5cGUiOiAic2hhMjU2IiwgIk5sIjogIjE2Nzc3MjE2MCIsICJOaCI6ICIwIiwgIm51bSI6ICIwIiwgIm1kX2xlbiI6ICIzMiIsICJoMCI6ICIzMTY5OTY3NTMwIiwgImgxIjogIjE0ODgyMTczMyIsICJoMiI6ICIzMDExNDQ0MzY5IiwgImgzIjogIjMyMTQyNzY4NDIiLCAiaDQiOiAiMzg1MzU4MDI3OCIsICJoNSI6ICIzMjE3OTM4Mzk2IiwgImg2IjogIjQ4MjczNjUzOSIsICJoNyI6ICI3NDk5Nzc1MjUifQ==",
+)
+DOC_PART_SIZE = 4194304
+
+
+def _openssl():
+    library, _ = sha_state._load_openssl()
+    if library is None:
+        pytest.skip("libcrypto is not available on this host")
+    return library
+
+
+def test_engine_selection_is_cached_and_self_tested(monkeypatch):
+    monkeypatch.setattr(sha_state, "_ENGINE", None)
+    assert sha_state.select_sha256_engine() is sha_state.select_sha256_engine()
+    factory, backend = sha_state.select_sha256_engine()
+    assert backend in {"openssl", "python"}
+    assert isinstance(factory(), OpenSSLSHA256State if backend == "openssl" else SHA256State)
+    if backend == "openssl":
+        assert sha_state._self_test(_openssl()) == ""
+
+
+def test_engine_falls_back_when_self_test_fails(monkeypatch):
+    monkeypatch.setattr(sha_state, "_ENGINE", None)
+    monkeypatch.setattr(sha_state, "_self_test", lambda openssl: "digest differs from hashlib")
+    records = _warning_records(monkeypatch)
+    first = sha_state.select_sha256_engine()
+    second = sha_state.select_sha256_engine()
+    assert first == second == (SHA256State, "python")
+    assert len(records) == 1 and "digest differs from hashlib" in records[0].getMessage()
+    assert "pure Python engine" in records[0].getMessage()
+
+
+@pytest.mark.parametrize("explicit", ["libcrypto.dylib", "/nonexistent/libcrypto.dylib"])
+def test_engine_explicit_path_is_strict(monkeypatch, explicit):
+    monkeypatch.setattr(sha_state, "_ENGINE", None)
+    monkeypatch.setattr(sha_state, "SHA256_LIBCRYPTO_PATH", explicit)
+    records = _warning_records(monkeypatch)
+    factory, backend = sha_state.select_sha256_engine()
+    assert (factory, backend) == (SHA256State, "python")
+    assert len(records) == 1 and explicit in records[0].getMessage()
+    assert sha_state._candidate_paths() == ([] if not explicit.startswith("/") else [explicit])
+
+
+@pytest.mark.parametrize("seed", [1, 7, 42])
+def test_openssl_random_chunks_match_hashlib_and_pure_python(seed):
+    openssl = _openssl()
+    rng = random.Random(seed)
+    payload = bytes(rng.getrandbits(8) for _ in range(rng.randrange(1, 64 * 1024)))
+    native, reference = OpenSSLSHA256State(openssl), SHA256State()
+    offset = 0
+    while offset < len(payload):
+        chunk = payload[offset : offset + rng.randrange(1, 5000)]
+        native.update(memoryview(chunk))
+        reference.update(chunk)
+        offset += len(chunk)
+    assert native.digest() == reference.digest() == hashlib.sha256(payload).digest()
+    for boundary in range(64, len(payload) // 64 * 64 + 1, 64 * 16):
+        left, right = OpenSSLSHA256State(openssl), SHA256State()
+        left.update(payload[:boundary])
+        right.update(payload[:boundary])
+        assert left.export_state() == right.export_state()
+        resumed = OpenSSLSHA256State.from_state(openssl, *left.export_state())
+        resumed.update(payload[boundary:])
+        assert resumed.digest() == hashlib.sha256(payload).digest()
+
+
+def test_openssl_copy_is_independent_and_export_requires_alignment():
+    openssl = _openssl()
+    state = OpenSSLSHA256State(openssl)
+    state.update(b"a" * 64)
+    snapshot = state.copy()
+    state.update(b"b" * 64)
+    assert snapshot.digest() == hashlib.sha256(b"a" * 64).digest()
+    assert state.digest() == hashlib.sha256(b"a" * 64 + b"b" * 64).digest()
+    state.update(b"tail")
+    with pytest.raises(ValueError, match="aligned"):
+        state.export_state()
+
+
+def test_openssl_from_state_rejects_invalid_words():
+    openssl = _openssl()
+    with pytest.raises(MultipartError):
+        OpenSSLSHA256State.from_state(openssl, 63, sha_state._IV)
+    with pytest.raises(MultipartError):
+        OpenSSLSHA256State.from_state(openssl, 64, (0, 0, 0, 0, 0, 0, 0, 1 << 32))
+
+
+@pytest.mark.parametrize("index", range(6))
+def test_doc_ctx_vectors_round_trip_through_both_engines(index):
+    fields = json.loads(base64.b64decode(DOC_CTX_VECTORS[index], validate=True))
+    offset = index * DOC_PART_SIZE
+    words = tuple(int(fields[f"h{i}"]) for i in range(8))
+    assert set(fields) == {"hash_type", "Nl", "Nh", "num", "md_len", *(f"h{i}" for i in range(8))}
+    assert all(isinstance(value, str) for value in fields.values())
+    assert (fields["hash_type"], fields["num"], fields["md_len"]) == ("sha256", "0", "32")
+    assert int(fields["Nl"]) + (int(fields["Nh"]) << 32) == offset * 8
+    if index == 0:
+        assert words == sha_state._IV
+    encoded = json.loads(base64.b64decode(prefix_header(offset, words)))
+    assert encoded == fields
+    openssl = _openssl()
+    resumed = OpenSSLSHA256State.from_state(openssl, offset, words)
+    assert resumed.export_state() == (offset, words)
+
+
+def test_backend_throughput():
+    factory, backend = sha_state.select_sha256_engine()
+    if backend != "openssl":
+        pytest.skip("libcrypto is not available on this host")
+    block = os.urandom(1024**2)
+    state = factory()
+    started = time.perf_counter()
+    for _ in range(256):
+        state.update(block)
+    mib_per_second = 256 / (time.perf_counter() - started)
+    if mib_per_second < 500:
+        warnings.warn(f"libcrypto prefix hashing only reached {mib_per_second:.0f} MiB/s", stacklevel=2)
+
+
+def test_settings_candidate_skips_large_files_on_pure_python(monkeypatch):
+    settings = replace(MultipartSettings.load("https://example.test"), mode="auto", threshold=1, pure_python_max=1024)
+    assert settings.hash_backend == "python"  # mode off never probes the engine
+    assert settings.candidate("model", 1024, b"x" * 1024)
+    records = _warning_records(monkeypatch, "modelscope_hub._multipart_config")
+    assert not settings.candidate("model", 4096, b"x" * 4096)
+    assert replace(settings, mode="required").candidate("model", 4096, b"x" * 4096)
+    assert replace(settings, hash_backend="openssl").candidate("model", 4096, b"x" * 4096)
+    assert ["ordinary blob upload" in record.getMessage() for record in records] == [True, False]
+
+
+def test_manifest_uses_engine_factory(execution, monkeypatch):
+    created = []
+
+    class Tracking(SHA256State):
+        def __init__(self):
+            super().__init__()
+            created.append(1)
+
+    monkeypatch.setattr(source_module, "prefix_state_factory", Tracking)
+    source, plan = fixture_source(b"y" * 300)
+    HashManifest(source, plan, execution, required_parts=[2])
+    assert len(created) == 1

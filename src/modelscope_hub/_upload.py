@@ -28,13 +28,14 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, BinaryIO, cast
+from typing import IO, TYPE_CHECKING, Any, BinaryIO, Literal, cast
 
 from tqdm.auto import tqdm
 
 from ._multipart_config import MultipartSettings
 from ._multipart_control import UploadExecution
-from ._multipart_upload import MultipartUploader
+from ._multipart_protocol import MultipartFallbackError
+from ._multipart_upload import BlobTransferResult, MultipartUploader
 from .constants import (
     API_CONNECTION_POOL_MAXSIZE,
     COMMIT_MAX_ACTIONS_PER_REQUEST,
@@ -924,9 +925,10 @@ class UploadManager:
         revision: str = "master",
         buffer_size_mb: int = 16,
         disable_tqdm: bool = False,
+        multipart: Literal["off", "auto", "required"] | None = None,
     ) -> dict:
         """Upload one file, using multipart only for an eligible LFS source."""
-        settings = MultipartSettings.load(self._client.endpoint)
+        settings = MultipartSettings.load(self._client.endpoint, override=multipart)
         arguments: dict[str, Any] = dict(
             repo_id=repo_id,
             repo_type=repo_type,
@@ -1120,9 +1122,10 @@ class UploadManager:
         sync_remote_repo: bool = False,
         tracker_path: str | Path | None = None,
         progress_callback: Any = None,
+        multipart: Literal["off", "auto", "required"] | None = None,
     ) -> dict | list[dict] | None:
         """Upload a folder, preserving the existing commit and recovery pipeline."""
-        settings = MultipartSettings.load(self._client.endpoint)
+        settings = MultipartSettings.load(self._client.endpoint, override=multipart)
         arguments: dict[str, Any] = dict(
             repo_id=repo_id,
             repo_type=repo_type,
@@ -1450,6 +1453,7 @@ class UploadManager:
                     pre_validated=pre_validated,
                     hash_info=lfs_hash_info_map.get(file_idx),
                     disable_tqdm=disable_tqdm,
+                    on_wire=_wire_reporter(path_in_repo_w),
                     **_execution_kwargs(execution),
                 )
                 logger.debug("Uploaded: %s", path_in_repo_w)
@@ -1492,6 +1496,16 @@ class UploadManager:
                 progress_callback(payload)
             except Exception as cb_error:  # noqa: BLE001 - a reporter must not fail the upload
                 logger.warning("Progress callback raised %s, continuing upload.", cb_error)
+
+        def _wire_reporter(path_in_repo: str) -> Callable[[int], None] | None:
+            """Per-part wire bytes for one multipart blob; confirmed bytes stay in ``_report``."""
+            if progress_callback is None:
+                return None
+
+            def on_wire(count: int) -> None:
+                _emit({"event": "wire", "repo_id": repo_id, "file": path_in_repo, "bytes": count})
+
+            return on_wire
 
         def _report(
             event: str,
@@ -2019,6 +2033,7 @@ class UploadManager:
         hash_info: dict | None = None,
         disable_tqdm: bool = False,
         execution: UploadExecution | None = None,
+        on_wire: Callable[[int], None] | None = None,
     ) -> dict:
         if tracker is None:
             tracker = NullTracker()
@@ -2103,6 +2118,7 @@ class UploadManager:
                         disable_tqdm=(disable_tqdm or file_size <= UPLOAD_BLOB_PROGRESS_THRESHOLD_BYTES),
                         tqdm_desc=f"[Uploading {file_path_in_repo}]",
                         pre_validated=pre_validated,
+                        on_wire=on_wire,
                         **_execution_kwargs(execution),
                     )
                     break
@@ -2179,6 +2195,7 @@ class UploadManager:
         buffer_size_mb: int = 16,
         pre_validated: Any = None,
         execution: UploadExecution | None = None,
+        on_wire: Callable[[int], None] | None = None,
     ) -> dict:
         if execution is not None:
             execution.check()
@@ -2192,15 +2209,18 @@ class UploadManager:
         candidate = execution is not None and execution.settings.candidate(repo_type, size, data)
         if pre_validated is True and candidate:
             assert execution is not None
-            result = MultipartUploader(
+            result = self._multipart_transfer(
                 execution,
-                home=self._config.config_dir,
                 repo_id=repo_id,
                 repo_type=repo_type,
                 sha256=sha256,
                 size=size,
                 data=cast(str | Path | bytes, data),
-            ).run(None)
+                upload_url=None,
+                disable_tqdm=disable_tqdm,
+                tqdm_desc=tqdm_desc,
+                on_wire=on_wire,
+            )
             res_d.update(
                 is_uploaded=result.ready,
                 is_reused=result.reused,
@@ -2247,8 +2267,12 @@ class UploadManager:
                         sha256=sha256,
                         size=size,
                         data=data,
+                        disable_tqdm=disable_tqdm,
+                        tqdm_desc=tqdm_desc,
+                        buffer_size_mb=buffer_size_mb,
                         pre_validated=True,
                         execution=execution,
+                        on_wire=on_wire,
                     )
                 logger.info("Blob %s already exists globally, reuse.", sha256[:8])
                 res_d["is_uploaded"] = True
@@ -2258,25 +2282,35 @@ class UploadManager:
 
         if candidate:
             assert execution is not None
-            result = MultipartUploader(
-                execution,
-                home=self._config.config_dir,
-                repo_id=repo_id,
-                repo_type=repo_type,
-                sha256=sha256,
-                size=size,
-                data=cast(str | Path | bytes, data),
-            ).run(upload_url)
-            res_d.update(
-                url=upload_url,
-                is_uploaded=result.ready,
-                is_reused=result.reused,
-                is_blob_uploaded=result.bytes_read > 0,
-                logical_uploaded_bytes=result.uploaded_bytes,
-                bytes_read_for_transport=result.bytes_read,
-                part_request_count=result.part_requests,
-            )
-            return res_d
+            try:
+                result = self._multipart_transfer(
+                    execution,
+                    repo_id=repo_id,
+                    repo_type=repo_type,
+                    sha256=sha256,
+                    size=size,
+                    data=cast(str | Path | bytes, data),
+                    upload_url=upload_url,
+                    disable_tqdm=disable_tqdm,
+                    tqdm_desc=tqdm_desc,
+                    on_wire=on_wire,
+                )
+            except MultipartFallbackError:
+                # The Mirror rejected multipart before any part existed; the same
+                # validated href still accepts the ordinary blob PUT.
+                logger.warning("Multipart upload is unavailable for blob %s; using the ordinary blob PUT.", sha256[:8])
+                res_d["multipart_fallback"] = True
+            else:
+                res_d.update(
+                    url=upload_url,
+                    is_uploaded=result.ready,
+                    is_reused=result.reused,
+                    is_blob_uploaded=result.bytes_read > 0,
+                    logical_uploaded_bytes=result.uploaded_bytes,
+                    bytes_read_for_transport=result.bytes_read,
+                    part_request_count=result.part_requests,
+                )
+                return res_d
 
         chunk_size = buffer_size_mb * 1024 * 1024
 
@@ -2319,6 +2353,45 @@ class UploadManager:
         res_d["logical_uploaded_bytes"] = size
         res_d["bytes_read_for_transport"] = stream.bytes_read
         return res_d
+
+    def _multipart_transfer(
+        self,
+        execution: UploadExecution,
+        *,
+        repo_id: str,
+        repo_type: str,
+        sha256: str,
+        size: int,
+        data: str | Path | bytes,
+        upload_url: str | None,
+        disable_tqdm: bool,
+        tqdm_desc: str,
+        on_wire: Callable[[int], None] | None,
+    ) -> BlobTransferResult:
+        with tqdm(
+            total=size,
+            unit="B",
+            unit_scale=True,
+            desc=tqdm_desc,
+            disable=disable_tqdm,
+        ) as pbar:
+
+            def wire(count: int) -> None:
+                # Wire-level bytes: a re-sent part counts again; confirmed bytes are tracked separately.
+                pbar.update(count)
+                if on_wire is not None:
+                    on_wire(count)
+
+            return MultipartUploader(
+                execution,
+                home=self._config.config_dir,
+                repo_id=repo_id,
+                repo_type=repo_type,
+                sha256=sha256,
+                size=size,
+                data=data,
+                on_wire=wire,
+            ).run(upload_url)
 
     # ------------------------------------------------------------------
     # Internal: batch blob validation

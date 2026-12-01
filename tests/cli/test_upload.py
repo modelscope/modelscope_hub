@@ -91,6 +91,19 @@ class TestUploadParser:
         args = parser.parse_args(["upload", "o/r", "."])
         assert args.max_workers is None
 
+    @pytest.mark.parametrize("mode", ["off", "auto", "required"])
+    def test_multipart_choices(self, parser, mode):
+        args = parser.parse_args(["upload", "o/r", ".", "--multipart", mode])
+        assert args.multipart == mode
+
+    def test_multipart_default_none_uses_environment(self, parser):
+        args = parser.parse_args(["upload", "o/r", "."])
+        assert args.multipart is None
+
+    def test_multipart_invalid_rejected(self, parser):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["upload", "o/r", ".", "--multipart", "maybe"])
+
     def test_use_cache_default_uses_environment(self, parser):
         args = parser.parse_args(["upload", "o/r", "."])
         assert args.use_cache is None
@@ -176,8 +189,28 @@ class TestUploadExecute:
         call_args = mock_api.upload_file.call_args
         assert call_args.args[0] == "owner/repo"
         assert call_args.args[3] == "weights.bin"
+        # Without the flag the environment keeps deciding; the kwarg is not even sent.
+        assert "multipart" not in call_args.kwargs
         out = capsys.readouterr().out
         assert "Upload complete" in out
+
+    def test_file_upload_multipart_flag_is_forwarded(self, parser, mock_api, tmp_path, capsys):
+        test_file = tmp_path / "weights.bin"
+        test_file.write_text("content")
+        args = parser.parse_args(["upload", "owner/repo", str(test_file), "--multipart", "required"])
+        with patch("modelscope_hub.cli.upload.make_api", return_value=mock_api):
+            UploadCommand(args).execute()
+        assert mock_api.upload_file.call_args.kwargs["multipart"] == "required"
+
+    def test_folder_upload_multipart_flag_is_forwarded(self, parser, mock_api, tmp_path, capsys):
+        upload_dir = tmp_path / "output"
+        upload_dir.mkdir()
+        (upload_dir / "a.txt").write_text("a")
+        args = parser.parse_args(["upload", "owner/repo", str(upload_dir), "--multipart", "off"])
+        with patch("modelscope_hub.cli.upload.make_api", return_value=mock_api):
+            UploadCommand(args).execute()
+        assert mock_api.upload_folder.call_args.kwargs["multipart"] == "off"
+        mock_api.upload_file.assert_not_called()
 
     def test_folder_upload(self, parser, mock_api, tmp_path, capsys):
         upload_dir = tmp_path / "output"

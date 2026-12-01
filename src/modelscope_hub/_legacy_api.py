@@ -1126,8 +1126,14 @@ class LegacyClient:
             if strict and "upload" in actions and (not isinstance(href, str) or not href):
                 raise MultipartError("LFS batch upload action is missing its URL.")
             result[oid] = href  # None means already exists
-        if strict and set(result) != expected:
-            raise MultipartError("LFS batch omitted one or more requested objects.")
+        if strict:
+            # LFS batch semantics: an object the server already holds is omitted from
+            # the response (pre.modelscope.cn does this for plain and upload_type=http
+            # requests alike); some deployments echo it without actions instead. Both
+            # mean "already exists", so the caller reuses the blob with no multipart
+            # request. Only a present-but-malformed entry is a contract violation.
+            for oid in expected - set(result):
+                result[oid] = None
         return result
 
     def _multipart_session(self) -> requests.Session:

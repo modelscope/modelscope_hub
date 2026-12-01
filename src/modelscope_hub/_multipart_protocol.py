@@ -45,6 +45,12 @@ class MultipartError(APIError):
     suggestion = "Preserve the upload state and retry manually after resolving the reported cause."
 
 
+class MultipartFallbackError(MultipartError):
+    """Auto mode may upload this blob with the ordinary PUT instead (no part was sent)."""
+
+    recovery_handled = False
+
+
 class MultipartFaultError(MultipartError):
     def __init__(self, name: str, recovery: str, ecode: str, *, detail: dict[str, Any], **kwargs: Any) -> None:
         super().__init__(f"Multipart {name} during {detail.get('action', 'upload')}.", **kwargs)
@@ -138,7 +144,20 @@ def _retry_after(raw: str | None) -> float | None:
     return max(0.0, value) if value < float("inf") else None
 
 
-def parse_response(response: Any, action: str, sha256: str, size: int) -> MultipartPlan | None:
+def _object_integrity(response: Any, action: str, body: dict[str, Any]) -> MultipartFaultError:
+    row = _BY_NAME["OBJECT_INTEGRITY"]
+    return MultipartFaultError(
+        *row,
+        detail={"action": action},
+        status_code=response.status_code,
+        request_id=body.get("RequestId"),
+        response_body=_redact_body(body),
+    )
+
+
+def parse_response(
+    response: Any, action: str, sha256: str, size: int, *, kind: str = "repo_blob"
+) -> MultipartPlan | None:
     try:
         body = response.json()
     except ValueError:
@@ -161,7 +180,21 @@ def parse_response(response: Any, action: str, sha256: str, size: int) -> Multip
     if success:
         if not isinstance(data, dict):
             raise MultipartError("Missing multipart Data object.")
-        completed = data == {} and action in {"status", "complete"}
+        if kind == "aigc_weights":
+            # The weights completion carries the file identity in PascalCase keys.
+            completed = "Sha256" in data or "Size" in data
+            if completed:
+                if action not in {"status", "init", "complete"}:
+                    raise MultipartError("Unexpected multipart completion.")
+                if (
+                    not isinstance(data.get("Sha256"), str)
+                    or data["Sha256"].lower() != sha256
+                    or type(data.get("Size")) is not int
+                    or data["Size"] != size
+                ):
+                    raise _object_integrity(response, action, body)
+        else:
+            completed = data == {} and action in {"status", "complete"}
         expected = "completed" if completed else "upload_required"
         header = response.headers.get("X-Upload-Status")
         if header is not None and header != expected:

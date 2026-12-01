@@ -1287,6 +1287,30 @@ UPLOAD_MULTIPART_MAX_RETRY_AFTER_SECONDS: int = _env_int(
     "Upload",
     allow_zero=True,
 )
+UPLOAD_MULTIPART_CONTROL_READ_TIMEOUT_SECONDS: int = _env_int(
+    "MODELSCOPE_UPLOAD_MULTIPART_CONTROL_READ_TIMEOUT_SECONDS",
+    300,
+    "Read timeout for multipart init/status/complete (the server allows 240s)",
+    "Upload",
+)
+UPLOAD_MULTIPART_COMPLETE_SETTLE_SECONDS: int = _env_int(
+    "MODELSCOPE_UPLOAD_MULTIPART_COMPLETE_SETTLE_SECONDS",
+    15,
+    "Wait between status polls after an uncertain complete outcome",
+    "Upload",
+)
+UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES: int = _env_bytes(
+    "MODELSCOPE_UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES",
+    256 * 1024**2,
+    "Largest file auto mode multipart-uploads with the pure Python hash engine",
+    "Upload",
+)
+
+# Hashing: optional native libcrypto for exportable SHA256 prefix state.
+_env_register(
+    "MODELSCOPE_SHA256_LIBCRYPTO_PATH", "", "Absolute path of a libcrypto for multipart prefix hashing", "Upload"
+)
+SHA256_LIBCRYPTO_PATH: str = _env("MODELSCOPE_SHA256_LIBCRYPTO_PATH") or ""
 
 # Upload: workers
 UPLOAD_MAX_CONCURRENT_WORKERS: int = _env_int(

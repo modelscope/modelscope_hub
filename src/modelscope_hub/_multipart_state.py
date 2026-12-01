@@ -22,6 +22,7 @@ from .config import _write_private_text
 from .utils.logger import get_logger
 
 logger = get_logger("multipart_state")
+STALE_SECONDS = 7 * 86400
 _LOCKS: weakref.WeakValueDictionary[str, object] = weakref.WeakValueDictionary()
 _LOCK_GUARD = threading.Lock()
 
@@ -82,7 +83,7 @@ class StateStore:
         parsed = urlsplit(url)
         return self.root / _key([parsed.scheme, parsed.netloc, parsed.path]) / ".state.json"
 
-    def _read(self, path: Path) -> UploadState | None:
+    def _read(self, path: Path, *, warn: bool = True) -> UploadState | None:
         try:
             _safe(path.parent, directory=True)
             _safe(path, directory=False)
@@ -120,13 +121,36 @@ class StateStore:
         except FileNotFoundError:
             return None
         except (OSError, ValueError, TypeError):
-            logger.warning("Unreadable multipart recovery hint; authenticated status will be used.")
+            if warn:
+                logger.warning("Unreadable multipart recovery hint; authenticated status will be used.")
             return None
+
+    def _prune(self) -> None:
+        """Drop finished or week-old hints so they never crowd out the target limit."""
+        try:
+            entries = list(self.root.iterdir())
+        except OSError:
+            return
+        now = time.time()
+        for directory in entries:
+            path = directory / ".state.json"
+            try:
+                finished = self._read(path, warn=False)
+                if (finished is not None and finished.ready) or now - path.stat().st_mtime > STALE_SECONDS:
+                    path.unlink()
+                    path.with_name(".lock").unlink(missing_ok=True)
+                    directory.rmdir()
+            except MultipartError:
+                # Unsafe paths stay for the pending() guard to reject.
+                continue
+            except OSError:
+                continue
 
     def pending(self) -> UploadState | None:
         if not self.enabled or not self.root.exists():
             return None
         _safe(self.root, directory=True)
+        self._prune()
         result = []
         for index, directory in enumerate(self.root.iterdir()):
             if index >= 16:
@@ -168,6 +192,7 @@ class StateStore:
             check()
             if self.enabled:
                 try:
+                    self._prune()
                     self._prepare(path)
                     lock_path = path.with_name(".lock")
                     if lock_path.exists() or lock_path.is_symlink():
