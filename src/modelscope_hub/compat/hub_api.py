@@ -13,6 +13,8 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
+from .._aigc_weights import preupload_aigc_weights
+from .._multipart_config import MultipartSettings
 from ..api import HubApi
 from ..constants import RepoType, Visibility
 from ..errors import (
@@ -92,6 +94,28 @@ def _resolve_aigc_readme_content(aigc_model: Any, override: str | None = None) -
     if content is not None and not isinstance(content, str):
         raise InvalidParameter("readme_content must be a string or None")
     return content
+
+
+def _preupload_aigc_weights(api: HubApi, aigc_model: Any, token: str | None) -> None:
+    """Register AIGC weights before model or tag creation.
+
+    ``MODELSCOPE_UPLOAD_MULTIPART_MODE`` other than ``off`` replaces the legacy
+    single-stream pre-upload with the resumable protocol; the local file must
+    match the declared weight identity (``weight_sha256`` / ``weight_size``)
+    before any request is sent. ``off`` keeps the legacy call unchanged.
+    """
+    cookies = api.get_cookies(access_token=token, cookies_required=True)
+    endpoint = api._config.endpoint
+    if MultipartSettings.load(api.legacy.endpoint).mode != "off":
+        path = getattr(aigc_model, "target_file", None) or aigc_model.model_path
+        preupload_aigc_weights(
+            path,
+            sha256=aigc_model.weight_sha256,
+            size=aigc_model.weight_size,
+            client=api.legacy,
+        )
+        return
+    aigc_model.preupload_weights(cookies=cookies, headers={}, endpoint=endpoint)
 
 
 def _upload_aigc_readme(api: HubApi, model_id: str, content: str | None, version: str) -> None:
@@ -433,12 +457,7 @@ class LegacyHubApi:
             else:
                 logger.warning("gated_mode is only effective when visibility is PRIVATE, ignored.")
 
-        cookies = api.get_cookies(access_token=token, cookies_required=True)
-        aigc_model.preupload_weights(
-            cookies=cookies,
-            headers={},
-            endpoint=api._config.endpoint,
-        )
+        _preupload_aigc_weights(api, aigc_model, token)
         api.legacy.create_aigc_model(body)
         aigc_model.upload_to_repo(_AigcUploadAdapter(api), model_id, token)
         _upload_aigc_readme(api, model_id, readme_content, aigc_model.tag)
@@ -480,12 +499,7 @@ class LegacyHubApi:
         else:
             owner, name = api._parse_repo_id(model_id)
             content = _resolve_aigc_readme_content(aigc_model, readme_content)
-            cookies = api.get_cookies(access_token=token, cookies_required=True)
-            aigc_model.preupload_weights(
-                cookies=cookies,
-                headers={},
-                endpoint=api._config.endpoint,
-            )
+            _preupload_aigc_weights(api, aigc_model, token)
             _upload_aigc_readme(api, model_id, content, tag_name)
             try:
                 api.legacy.create_aigc_model_tag(

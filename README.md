@@ -1175,6 +1175,27 @@ Token is persisted locally after `ms-hub login` and auto-loaded in subsequent se
 | `MODELSCOPE_UPLOAD_COMMIT_MAX_ATTEMPTS` | `5` | Maximum attempts for one transient commit failure |
 | `MODELSCOPE_UPLOAD_BLOB_CONNECT_TIMEOUT_SECONDS` | `30` | Blob upload connect timeout (seconds) |
 | `MODELSCOPE_UPLOAD_BLOB_READ_TIMEOUT_SECONDS` | `3600` | Blob upload read timeout (seconds) |
+| `MODELSCOPE_UPLOAD_MULTIPART_MODE` | `off` | Resumable multipart mode: `off`, `auto`, or `required` |
+| `MODELSCOPE_UPLOAD_MULTIPART_THRESHOLD` | `64MiB` | Minimum eligible LFS source size for multipart upload |
+| `MODELSCOPE_UPLOAD_MULTIPART_PART_SIZE` | `0` | Requested part size; `0` uses the server plan |
+| `MODELSCOPE_UPLOAD_MULTIPART_TRUSTED_ORIGINS` | — | Comma-separated additional exact HTTPS Mirror origins |
+| `MODELSCOPE_UPLOAD_MULTIPART_MAX_CONCURRENT_REQUESTS` | `8` | Total multipart and ordinary blob request slots per enabled call |
+| `MODELSCOPE_UPLOAD_MULTIPART_PART_WORKERS` | `4` | Maximum concurrent part requests per blob |
+| `MODELSCOPE_UPLOAD_MULTIPART_HASH_WORKERS` | `2` | Maximum concurrent multipart source scanners |
+| `MODELSCOPE_UPLOAD_MULTIPART_IO_CHUNK_SIZE` | `1MiB` | Multipart source reader and scanner buffer size |
+| `MODELSCOPE_UPLOAD_MULTIPART_MAX_RESPONSE_BYTES` | `4MiB` | Maximum buffered multipart JSON response size |
+| `MODELSCOPE_UPLOAD_MULTIPART_LOCK_TIMEOUT_SECONDS` | `600` | Maximum local multipart state-lock wait (seconds) |
+| `MODELSCOPE_UPLOAD_MULTIPART_MAX_RECOVERY_ROUNDS` | `3` | Maximum repair rounds per blob |
+| `MODELSCOPE_UPLOAD_MULTIPART_MAX_RECOVERY_ACTIONS` | `8` | Maximum recovery actions per blob |
+| `MODELSCOPE_UPLOAD_MULTIPART_MAX_REINITIALIZATIONS` | `1` | Maximum new sessions after the initial init |
+| `MODELSCOPE_UPLOAD_MULTIPART_MAX_TOKEN_REFRESHES` | `2` | Maximum authenticated token refreshes per blob |
+| `MODELSCOPE_UPLOAD_MULTIPART_MAX_RETRY_AFTER_SECONDS` | `60` | Longest multipart Retry-After delay honored (seconds) |
+| `MODELSCOPE_UPLOAD_MULTIPART_CONTROL_READ_TIMEOUT_SECONDS` | `300` | Read timeout for multipart init/status/complete requests (seconds); the server allows 240 s |
+| `MODELSCOPE_UPLOAD_MULTIPART_COMPLETE_SETTLE_SECONDS` | `15` | Wait between status polls after an uncertain complete outcome (seconds) |
+| `MODELSCOPE_UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES` | `256MiB` | Largest source `auto` mode uploads with the pure Python hash engine; larger sources use the ordinary blob PUT (`required` only warns) |
+| `MODELSCOPE_SHA256_LIBCRYPTO_PATH` | — | Absolute path of a libcrypto shared library for the native SHA256 prefix engine; when unset, common system libraries are probed |
+
+Resumable multipart is pre-release and disabled by default. It applies to eligible model/dataset LFS sources (`MODELSCOPE_UPLOAD_MULTIPART_THRESHOLD` or larger) and to LoRA weight pre-uploads from the compat `create_model` / `create_model_tag` AIGC path, and preserves the existing commit pipeline. Every session runs status-first, initializes only on `UPLOAD_NOT_FOUND`, sends only pending or dirty parts, and completes once; a rerun resumes from the local state hint and never re-sends confirmed parts. The whole-file and part digests use Python's `hashlib`; the protocol-required SHA256 prefix state uses a native libcrypto engine (located automatically or through `MODELSCOPE_SHA256_LIBCRYPTO_PATH`, accepted only after a self-test) and falls back to a pure Python engine that is thousands of times slower. No additional Python dependencies or persistent hash caches are used. `auto` falls back to the ordinary blob PUT when the Mirror rejects multipart before any part exists or when the pure Python engine would hash a source above `MODELSCOPE_UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES`; `required` raises instead of falling back. Service interoperability, full regression, and throughput/RSS validation remain release gates.
 
 Capacity thresholds are advisory and emit warnings without blocking upload. Structural errors (invalid paths, missing inputs, changed files) still fail immediately, while the server's per-commit action ceiling is always enforced by splitting. A manual rerun retries every file not marked committed, including files whose previous run ended with a non-retryable error.
 
