@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -15,6 +16,7 @@ from modelscope_hub._multipart_config import MultipartSettings, MultipartTarget,
 from modelscope_hub._multipart_control import UploadExecution
 from modelscope_hub._multipart_protocol import MultipartError, MultipartFallbackError, MultipartFaultError
 from modelscope_hub._multipart_upload import MultipartUploader
+from modelscope_hub.compat import LegacyHubApi
 from tests.test_multipart_hash_recovery import PART, Mirror, fault, response
 from tests.test_sha256_prefix import resumed_digest
 
@@ -439,3 +441,104 @@ def test_weight_target_validation_is_strict(weights):
             settings.validate_target(MultipartTarget("aigc_weights", url, "", "aigc_weights", sha, 10))
     with pytest.raises(InvalidParameter):
         settings.validate_target(MultipartTarget("aigc_weights", WEIGHTS_URL, "", "aigc_weights", "A" * 64, 10))
+
+
+class _CompatAigc:
+    """AIGC model object as the ``modelscope`` package hands it to the compat layer."""
+
+    tag = "v1.0"
+    cover_images = []
+    aigc_type = "LoRA"
+    description = "offline"
+    base_model_type = "SD_XL"
+    base_model_id = ""
+    weight_filename = "weights.bin"
+    trigger_words = []
+    model_source = "USER_UPLOAD"
+    base_model_sub_type = "SD_XL"
+    official_tags = []
+    readme_content = None
+
+    def __init__(self, path, sha, size):
+        self.model_path = str(path)
+        self.weight_sha256 = sha
+        self.weight_size = size
+        self.legacy_calls = mock.Mock()
+        self.upload_to_repo = mock.Mock(return_value=True)
+
+    def preupload_weights(self, **kwargs):
+        self.legacy_calls(**kwargs)
+
+
+def _compat(weights):
+    # Bind the compat layer to the Mirror's client instead of building a new one.
+    compat = LegacyHubApi.__new__(LegacyHubApi)
+    compat._api = weights.api
+    compat._endpoint = None
+    return compat
+
+
+@pytest.mark.parametrize("entry", ["model", "tag"])
+@pytest.mark.parametrize("mode", ["auto", "required"])
+def test_compat_entries_preupload_through_multipart_before_creation(weights, tmp_path, monkeypatch, entry, mode):
+    data = b"w" * (PART + 10)
+    sha = weights.add(data)
+    aigc = _CompatAigc(write(tmp_path, data), sha, len(data))
+    created = []
+
+    def create(body):
+        assert "complete" in actions(weights), "weights must be registered before the model/tag request"
+        created.append(body["WeightsSha256"])
+
+    monkeypatch.setattr(constants, "UPLOAD_MULTIPART_MODE", mode)
+    monkeypatch.setattr(weights.api.legacy, "create_aigc_model", create)
+    monkeypatch.setattr(weights.api.legacy, "create_aigc_model_tag", create)
+    compat = _compat(weights)
+    if entry == "model":
+        compat.create_model("owner/lora", aigc_model=aigc, visibility=1)
+        assert aigc.upload_to_repo.call_count == 1
+    else:
+        compat.create_model_tag("owner/lora", "v1.0", aigc_model=aigc)
+    assert aigc.legacy_calls.call_args_list == []
+    assert created == [sha]
+    assert actions(weights)[0] == "status" and actions(weights)[-1] == "complete"
+    assert actions(weights).count("part") == 2 and "init" in actions(weights)
+
+
+@pytest.mark.parametrize("entry", ["model", "tag"])
+def test_compat_entries_keep_the_legacy_preupload_when_multipart_is_off(weights, tmp_path, monkeypatch, entry):
+    data = b"w" * (PART + 10)
+    sha = weights.add(data)
+    aigc = _CompatAigc(write(tmp_path, data), sha, len(data))
+    created = []
+    monkeypatch.setattr(constants, "UPLOAD_MULTIPART_MODE", "off")
+    monkeypatch.setattr(weights.api.legacy, "create_aigc_model", lambda body: created.append(body))
+    monkeypatch.setattr(weights.api.legacy, "create_aigc_model_tag", lambda body: created.append(body))
+    compat = _compat(weights)
+    if entry == "model":
+        compat.create_model("owner/lora", aigc_model=aigc, visibility=1)
+    else:
+        compat.create_model_tag("owner/lora", "v1.0", aigc_model=aigc)
+    assert len(created) == 1 and weights.requests == []
+    legacy = aigc.legacy_calls.call_args.kwargs
+    assert legacy["endpoint"] == weights.api._config.endpoint and legacy["headers"] == {}
+    assert "m_session_id" in {cookie.name for cookie in legacy["cookies"]}
+
+
+@pytest.mark.parametrize("field", ["weight_sha256", "weight_size"])
+@pytest.mark.parametrize("entry", ["model", "tag"])
+def test_compat_entries_reject_identity_mismatch_before_any_request(weights, tmp_path, monkeypatch, field, entry):
+    data = b"w" * (PART + 10)
+    sha = weights.add(data)
+    aigc = _CompatAigc(write(tmp_path, data), sha, len(data))
+    setattr(aigc, field, "0" * 64 if field == "weight_sha256" else len(data) + 1)
+    created = []
+    monkeypatch.setattr(weights.api.legacy, "create_aigc_model", lambda body: created.append(body))
+    monkeypatch.setattr(weights.api.legacy, "create_aigc_model_tag", lambda body: created.append(body))
+    compat = _compat(weights)
+    with pytest.raises(InvalidParameter, match="does not match"):
+        if entry == "model":
+            compat.create_model("owner/lora", aigc_model=aigc, visibility=1)
+        else:
+            compat.create_model_tag("owner/lora", "v1.0", aigc_model=aigc)
+    assert created == [] and weights.requests == [] and aigc.upload_to_repo.call_count == 0

@@ -27,7 +27,7 @@ import fnmatch
 import time
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Any, BinaryIO, TypeAlias, TypeVar
+from typing import Any, BinaryIO, Literal, TypeAlias, TypeVar
 from urllib.parse import urlparse
 
 from requests.cookies import RequestsCookieJar
@@ -2103,6 +2103,7 @@ class HubApi:
         revision: str | None = None,
         buffer_size_mb: int = 16,
         disable_tqdm: bool = False,
+        multipart: Literal["off", "auto", "required"] | None = None,
     ) -> dict:
         """Upload a single file to a repository.
 
@@ -2130,6 +2131,9 @@ class HubApi:
             Buffer size in MiB for reading file data. Default 16.
         disable_tqdm : bool, optional
             Disable progress bar. Default False.
+        multipart : str, optional
+            ``"off"``, ``"auto"`` or ``"required"`` for eligible LFS sources.
+            When omitted, ``MODELSCOPE_UPLOAD_MULTIPART_MODE`` applies.
 
         Returns
         -------
@@ -2164,6 +2168,7 @@ class HubApi:
             revision=revision or "master",
             buffer_size_mb=buffer_size_mb,
             disable_tqdm=disable_tqdm,
+            multipart=multipart,
         )
 
     def upload_folder(
@@ -2184,6 +2189,7 @@ class HubApi:
         sync_remote_repo: bool = False,
         tracker_path: str | Path | None = None,
         progress_callback: Callable[[dict], None] | None = None,
+        multipart: Literal["off", "auto", "required"] | None = None,
     ) -> dict | list[dict] | None:
         """Upload an entire folder to a repository with resumable support.
 
@@ -2234,6 +2240,9 @@ class HubApi:
             ``committed_files``, ``committed_bytes``, ``total_files``,
             ``total_bytes``, ``skipped_files``, ``elapsed`` and ``error``.
             Exceptions raised by the callback are logged and swallowed.
+        multipart : str, optional
+            ``"off"``, ``"auto"`` or ``"required"`` for eligible LFS sources.
+            When omitted, ``MODELSCOPE_UPLOAD_MULTIPART_MODE`` applies.
 
         Returns
         -------
@@ -2271,6 +2280,7 @@ class HubApi:
             sync_remote_repo=sync_remote_repo,
             tracker_path=tracker_path,
             progress_callback=progress_callback,
+            multipart=multipart,
         )
 
     def download_file(
