@@ -342,6 +342,32 @@ def test_upload_folder_dot_path_in_repo_commits_root_relative_paths(tmp_path: Pa
     assert not any(op["path"].startswith("./") for op in operations)
 
 
+@pytest.mark.parametrize(
+    ("path_in_repo", "orphan"),
+    [(".", "old.txt"), ("./data", "data/old.txt"), ("data\\", "data/old.txt")],
+)
+def test_upload_folder_sync_scopes_orphans_by_normalized_path_in_repo(
+    tmp_path: Path, path_in_repo: str, orphan: str
+) -> None:
+    manager, client = _make_manager()
+    (tmp_path / "new.txt").write_bytes(b"new")
+    client.list_repo_files.return_value = [{"Path": orphan, "Type": "blob"}]
+
+    manager.upload_folder(
+        repo_id="owner/repo",
+        repo_type="model",
+        folder_path=tmp_path,
+        path_in_repo=path_in_repo,
+        max_workers=1,
+        use_cache=False,
+        disable_tqdm=True,
+        sync_remote_repo=True,
+    )
+
+    operations = [op for call in client.create_commit.call_args_list for op in call.kwargs["operations"]]
+    assert [op["path"] for op in operations if op["action"] == "delete"] == [orphan]
+
+
 def test_upload_folder_batch_presigns_in_configured_group_size(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(upload_module, "UPLOAD_LFS_FORCE_THRESHOLD_BYTES", 0)
     monkeypatch.setattr(upload_module, "UPLOAD_BLOB_VALIDATION_BATCH_MAX_OBJECTS", 3)

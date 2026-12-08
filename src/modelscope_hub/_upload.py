@@ -1721,7 +1721,7 @@ class UploadManager:
         # Sync: delete remote orphan files only after every upload commit landed.
         deleted_count = 0
         if sync_remote_repo and not all_failures:
-            prefix = path_in_repo.strip("/") if path_in_repo else ""
+            prefix = _normalize_path_in_repo(path_in_repo)
             orphans = self._compute_remote_orphans(
                 repo_id=repo_id,
                 repo_type=repo_type,
