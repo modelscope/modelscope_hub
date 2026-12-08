@@ -1536,6 +1536,20 @@ _env_register(
     "Core",
 )
 
+#: Engine selection for ``ms agent install``: ``auto`` tries the locally
+#: installed poly-core first and falls back to the agent plugin; ``poly``
+#: requires poly-core (no fallback); ``plugin`` keeps the pre-poly behaviour.
+#: Read logic lives in :mod:`modelscope_hub.agent._poly`.
+ENV_AGENT_ENGINE: str = "MODELSCOPE_AGENT_ENGINE"
+DEFAULT_AGENT_ENGINE: str = "auto"
+
+_env_register(
+    ENV_AGENT_ENGINE,
+    DEFAULT_AGENT_ENGINE,
+    "Install engine for 'ms agent install': auto (poly-core first, plugin fallback), poly, or plugin",
+    "Core",
+)
+
 # ---------------------------------------------------------------------------
 # Kernels (``modelscope_hub.kernels``)
 #
@@ -1563,6 +1577,7 @@ __all__ = [
     "COMMIT_MAX_ACTIONS_PER_REQUEST",
     "CONFIG_DIR_NAME",
     "DATASET_LFS_SUFFIX",
+    "DEFAULT_AGENT_ENGINE",
     "DEFAULT_AGENT_PLUGIN_REPO",
     "DEFAULT_AGENT_PLUGIN_REVISION",
     "DEFAULT_CACHE_DIR_NAME",
@@ -1592,6 +1607,7 @@ __all__ = [
     "DOWNLOAD_FILE_LOCK_TIMEOUT_SECONDS",
     "REPO_TREE_PAGE_TIMEOUT_SECONDS",
     "REPO_TREE_LIST_TIMEOUT_SECONDS",
+    "ENV_AGENT_ENGINE",
     "ENV_AGENT_PLUGIN_REPO",
     "ENV_FILE_LOCK",
     "ENV_CACHE",

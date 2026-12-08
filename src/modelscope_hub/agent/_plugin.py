@@ -566,7 +566,12 @@ def install_agent(
     token: str | None = None,
     cache_dir: str | None = None,
 ) -> InstallOutcome:
-    """Fetch or install *repo*'s agent through its framework plugin.
+    """Fetch or install *repo*'s agent through poly-core or its framework plugin.
+
+    With no plugin pinned (``plugin_repo`` argument or
+    ``MODELSCOPE_AGENT_PLUGIN_REPO``), the local poly-core engine is tried
+    first; the plugin path below is the fallback. See
+    :mod:`modelscope_hub.agent._poly` for the engine contract.
 
     An allow-listed plugin is always downloaded **and executed** -- there is no
     inspect-only mode. Authorisation is the compile-time owner allow-list, not a
@@ -590,6 +595,26 @@ def install_agent(
         raise InvalidParameter("--repo is required, in 'owner/name' form.")
     repo = repo.strip()
     HubApi._parse_repo_id(repo)
+
+    # Poly-first: with no plugin pinned by flag or environment, try the local
+    # poly-core engine before fetching any remote code. ``None`` means "not
+    # handled" and falls through to the plugin path unchanged; an outcome is a
+    # final verdict. Imported here, not at module level: poly-core's hub bridge
+    # imports this package back. See :mod:`modelscope_hub.agent._poly`.
+    if plugin_repo is None and not (os.environ.get(constants.ENV_AGENT_PLUGIN_REPO) or "").strip():
+        from ._poly import try_poly_install
+
+        poly_outcome = try_poly_install(
+            repo,
+            name=name,
+            framework=framework,
+            local_dir=local_dir,
+            dry_run=dry_run,
+            endpoint=endpoint,
+            token=token,
+        )
+        if poly_outcome is not None:
+            return poly_outcome
 
     plugin_repo_id = resolve_plugin_repo(plugin_repo)
     owner, plugin_name = assert_trusted_owner(plugin_repo_id)

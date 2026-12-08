@@ -8,7 +8,8 @@ Framework-aware operations (convert, watch/sync, status, backups, restore, stop)
 live in **modelscope-agent** -- use ``ms-agent agent ...``.
 
 ``install`` is the exception, and it keeps that boundary by delegating rather
-than knowing: it fetches a framework plugin and hands the agent id over, so no
+than knowing: it tries the local poly-core engine first when one is installed,
+and otherwise fetches a framework plugin and hands the agent id over, so no
 framework file layout enters this distribution.
 """
 
@@ -274,7 +275,7 @@ def _cmd_install(
     endpoint,
     token,
 ) -> int:
-    """Install an agent through its framework plugin.
+    """Install an agent through poly-core or its framework plugin.
 
     The gates in :func:`install_agent` raise rather than return a code, and are
     deliberately not caught here so ``run_cmd`` maps them to exit 2: a
@@ -306,6 +307,9 @@ def _cmd_install(
         if outcome.operation:
             info(f"entry : {plugin.entry_module}.{outcome.operation}()")
         info(f"scope : {plugin.scope()}")
+    elif outcome.operation == "poly_download" and not quiet:
+        # No plugin ran; say which engine did, so exit 0 is not anonymous.
+        info("engine: poly-core (local; no remote plugin executed)")
 
     if not outcome.ok:
         _fail(outcome.error or "install failed")
@@ -320,11 +324,19 @@ def _cmd_install(
         root = getattr(result, "root", None)
         # ``fetch_raw`` stages files for the install layer to place; reporting
         # "Installed" would hide that no framework was touched.
-        verb, where = ("Fetched", "to") if outcome.operation == "fetch_raw" else ("Installed", "under")
-        if written is not None and root is not None:
-            success(f"{verb} {repo}: {len(written)} file(s) {where} {root}")
+        fetch = outcome.operation == "fetch_raw"
+        if dry_run:
+            # Neither engine wrote anything; "Installed" would claim a change
+            # that did not happen.
+            verb, where = ("would fetch", "to") if fetch else ("would install", "under")
+            suffix = f" {where} {root}" if root is not None else ""
+            success(f"[dry-run] {verb} {repo}{suffix}")
         else:
-            success(f"{verb} {repo}")
+            verb, where = ("Fetched", "to") if fetch else ("Installed", "under")
+            if written is not None and root is not None:
+                success(f"{verb} {repo}: {len(written)} file(s) {where} {root}")
+            else:
+                success(f"{verb} {repo}")
     return 0
 
 
@@ -332,7 +344,7 @@ def _cmd_install(
 # CLI command
 # ---------------------------------------------------------------------------
 class AgentCommand(CLICommand):
-    """Agent repositories: raw file transfer, plus plugin-driven install."""
+    """Agent repositories: raw file transfer, plus engine-driven install (poly-core first, plugin fallback)."""
 
     @staticmethod
     def register(subparsers: SubParsers) -> None:
@@ -347,7 +359,7 @@ class AgentCommand(CLICommand):
             "\n"
             "note:\n"
             f"  {_CONVERT_HINT}\n"
-            "  `install` delegates to a framework plugin; see `ms agent install --help`.\n"
+            "  `install` tries local poly-core first, then a framework plugin; see `ms agent install --help`.\n"
             "\n"
             "examples:\n"
             "  ms agent download -r user/my-agent --local-dir ./my-agent\n"
@@ -360,8 +372,9 @@ class AgentCommand(CLICommand):
             help="Agent repositories: raw file transfer (download, upload, list) and install.",
             description=(
                 "Work with remote agent repositories. `download`/`upload`/`list` are low-level raw "
-                "file transfer. " + _CONVERT_HINT + " `install` instead resolves a framework plugin, "
-                "fetches it from a model repository, and delegates the install to it."
+                "file transfer. " + _CONVERT_HINT + " `install` instead tries the local poly-core engine "
+                "first, and otherwise resolves a framework plugin, fetches it from a model repository, "
+                "and delegates the install to it."
             ),
             epilog=_epilog,
             formatter_class=RawDescriptionHelpFormatter,
@@ -432,14 +445,16 @@ class AgentCommand(CLICommand):
         # ---- install ----
         p_install = agent_sub.add_parser(
             "install",
-            help="Install an agent into its framework via the agent plugin",
+            help="Install an agent into its framework (local poly-core first, agent plugin fallback)",
             formatter_class=RawDescriptionHelpFormatter,
             description=(
-                "Download an agent repository and hand it to the framework plugin. A plugin with an "
+                "Download an agent repository and install it into its framework. With a local "
+                "poly-core (PolyWeaver) installation that supports the framework, poly runs and no "
+                "plugin code is fetched; otherwise the framework plugin handles it. A plugin with an "
                 "install entry point places the agent into the framework's workspace; one that only "
                 "transports bytes writes the files into a destination directory and leaves placement "
-                "to whatever runs next. Every run prints a 'scope :' line with what that plugin build "
-                "supports.\n\n"
+                "to whatever runs next. A plugin run prints a 'scope :' line with what that plugin build "
+                "supports; a poly run prints 'engine: poly-core'.\n\n"
                 f"The plugin is official code chosen by a compile-time owner allow-list "
                 f"({', '.join(sorted(AGENT_PLUGIN_TRUSTED_OWNERS))}), checked before any download and "
                 f"the whole authorisation: an allow-listed plugin is fetched and run with no separate "
@@ -454,16 +469,21 @@ class AgentCommand(CLICommand):
             help="Agent repository to install, in owner/name format (e.g. user/my-agent)",
         )
         p_install.add_argument(
-            "-n", "--name", default=None, help="Sub-agent name to install (default: the plugin's choice)"
+            "-n", "--name", default=None, help="Sub-agent name to install (default: the engine's choice)"
         )
-        p_install.add_argument("--framework", default=None, help="Override framework detection")
+        p_install.add_argument(
+            "--framework",
+            default=None,
+            help="Target framework: poly-core converts the repo's assets to it; "
+            "on the plugin path it overrides framework detection",
+        )
         p_install.add_argument(
             "--local-dir",
             default=None,
-            help="Where the agent repository is downloaded, not where it is installed: an installing "
-            "plugin still puts the agent in the framework's own home (e.g. ~/.ms_agent, ~/.qwenpaw) "
-            "and leaves your directory alone. Omitted, downloads go to "
-            "$MODELSCOPE_CACHE/agent/agent-staging/ and are cleaned up on success.",
+            help="Plugin path: where the agent repository is downloaded, not where it is installed -- "
+            "an installing plugin still puts the agent in the framework's own home (e.g. ~/.ms_agent, "
+            "~/.qwenpaw); omitted, downloads go to $MODELSCOPE_CACHE/agent/agent-staging/ and are "
+            "cleaned up on success. Poly path: overrides the framework workspace root itself.",
         )
         p_install.add_argument(
             "--plugin-repo",
@@ -479,12 +499,23 @@ class AgentCommand(CLICommand):
         p_install.add_argument(
             "--dry-run",
             action="store_true",
-            help="Ask the plugin to report instead of change anything. The plugin is still downloaded, "
-            "imported and run -- only its writes are suppressed",
+            help="Report instead of writing. Poly path: poly-core prints its plan. Plugin path: the "
+            "plugin is still downloaded, imported and run -- only its writes are suppressed",
         )
-        p_install.add_argument("-y", "--yes", action="store_true", help="Answer the plugin's prompts yes")
-        p_install.add_argument("--force", action="store_true", help="Let the plugin overwrite an existing agent")
-        p_install.add_argument("-q", "--quiet", action="store_true", help="Suppress the plugin's progress output")
+        p_install.add_argument(
+            "-y", "--yes", action="store_true", help="Answer the plugin's prompts yes (plugin path only)"
+        )
+        p_install.add_argument(
+            "--force",
+            action="store_true",
+            help="Let the plugin overwrite an existing agent (plugin path only; poly-core backs up before overwriting)",
+        )
+        p_install.add_argument(
+            "-q",
+            "--quiet",
+            action="store_true",
+            help="Suppress hub output; also passed to the plugin. Poly-core's own output is not suppressed",
+        )
         add_subcmd_token_endpoint(p_install)
 
     def execute(self) -> None:
