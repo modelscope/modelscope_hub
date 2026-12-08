@@ -509,9 +509,16 @@ class FileStatus:
 class UploadTracker:
     """Persistent JSON cache at {folder}/.ms_upload_cache for resumable uploads."""
 
-    def __init__(self, cache_path: str | Path, repo_id: str) -> None:
+    def __init__(
+        self,
+        cache_path: str | Path,
+        repo_id: str,
+        repo_type: str = "",
+        revision: str = "",
+    ) -> None:
         self._path = Path(cache_path)
         self._repo_id = repo_id
+        self._target = {"repo_type": repo_type, "revision": revision}
         self._files: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._dirty = False
@@ -604,6 +611,7 @@ class UploadTracker:
             data = {
                 "version": _TRACKER_VERSION,
                 "repo_id": self._repo_id,
+                **self._target,
                 "files": {k: dict(v) for k, v in self._files.items()},
             }
             self._dirty = False
@@ -655,6 +663,7 @@ class UploadTracker:
             return
 
         self._files = data.get("files", {})
+        self._check_target(data)
         committed_count = sum(1 for e in self._files.values() if e.get("status") == FileStatus.COMMITTED)
         if committed_count > 0:
             logger.info(
@@ -663,6 +672,22 @@ class UploadTracker:
                 committed_count,
             )
         self._check_legacy_progress()
+
+    def _check_target(self, data: dict) -> None:
+        """Forget upload progress recorded for another repo type or revision.
+
+        Hashes describe the local files and stay valid. A cache written before
+        the target was recorded is assumed to belong to the current one.
+        """
+        stored = {name: data.get(name, "") for name in self._target}
+        if stored == self._target:
+            return
+        if any(stored[name] and stored[name] != value for name, value in self._target.items()):
+            logger.info("Upload tracker belongs to another repo type or revision, keeping only file hashes.")
+            for entry in self._files.values():
+                entry.pop("status", None)
+                entry.pop("error_type", None)
+        self._dirty = True
 
     def _migrate_v1(self, data: dict) -> None:
         migrated = {}
@@ -1134,7 +1159,9 @@ class UploadManager:
         folder_path_resolved = Path(folder_path).resolve()
         if use_cache:
             cache_path = Path(tracker_path).expanduser() if tracker_path else folder_path_resolved / UPLOAD_CACHE_FILE
-            tracker: UploadTracker | NullTracker = UploadTracker(cache_path, repo_id=repo_id)
+            tracker: UploadTracker | NullTracker = UploadTracker(
+                cache_path, repo_id=repo_id, repo_type=repo_type, revision=revision
+            )
         else:
             tracker = NullTracker()
 

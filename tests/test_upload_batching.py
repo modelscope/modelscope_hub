@@ -554,6 +554,31 @@ def test_external_tracker_lets_a_second_run_skip_committed_files(tmp_path: Path)
     assert client.create_commit.call_count == 1
 
 
+@pytest.mark.parametrize(
+    ("repo_type", "revision"),
+    [("model", "dev"), ("dataset", "master")],
+)
+def test_cache_does_not_skip_files_committed_to_another_target(tmp_path: Path, repo_type: str, revision: str) -> None:
+    manager, client = _make_manager()
+    (tmp_path / "README.md").write_bytes(b"hello")
+
+    for target_type, target_revision in [("model", "master"), (repo_type, revision), (repo_type, revision)]:
+        manager.upload_folder(
+            repo_id="owner/repo",
+            repo_type=target_type,
+            revision=target_revision,
+            folder_path=tmp_path,
+            max_workers=1,
+            use_cache=True,
+            disable_tqdm=True,
+        )
+
+    # The new target gets its own commit; repeating it is still skipped.
+    assert client.create_commit.call_count == 2
+    assert client.create_commit.call_args.kwargs["revision"] == revision
+    assert client.create_commit.call_args.kwargs["repo_type"] == repo_type
+
+
 def test_resume_replans_only_pending_files_into_compact_batches(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(upload_module, "UPLOAD_COMMIT_BATCH_MAX_OPERATIONS", 4)
     monkeypatch.setattr(upload_module, "UPLOAD_ADAPTIVE_BATCHING_ENABLED", False)
