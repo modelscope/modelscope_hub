@@ -1,7 +1,7 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
 """Poly-first dispatch in ``install_agent`` (``modelscope_hub.agent._poly``).
 
-Mock-only: poly-core is faked through ``sys.modules`` so the suite never needs
+Mock-only: polyweaver is faked through ``sys.modules`` so the suite never needs
 it installed, and the plugin path is a sentinel that records it was reached.
 The three answers under test are the engine's contract: ``None`` (fall back to
 the plugin), a success outcome, and a final failure outcome that must NOT fall
@@ -21,7 +21,7 @@ from modelscope_hub.agent import _plugin, _poly
 from modelscope_hub.errors import NotSupportedError
 
 REPO = "owner/my-agent"
-COMMANDS = "poly_core.agenthub._commands"
+COMMANDS = "polyweaver.agenthub._commands"
 
 
 class _CallLog(list):
@@ -38,7 +38,7 @@ def _clean_env(monkeypatch):
 
 @pytest.fixture
 def fake_poly(monkeypatch):
-    """Inject a fake ``poly_core.agenthub._commands``; return its call log.
+    """Inject a fake ``polyweaver.agenthub._commands``; return its call log.
 
     ``state`` knobs on the returned list object: ``rc`` (exit code),
     ``exc`` (exception to raise from cmd_download), ``check_error``
@@ -71,7 +71,7 @@ def fake_poly(monkeypatch):
 
     module.check_framework = check_framework  # type: ignore[attr-defined]
     module.cmd_download = cmd_download  # type: ignore[attr-defined]
-    for name in ("poly_core", "poly_core.agenthub", COMMANDS):
+    for name in ("polyweaver", "polyweaver.agenthub", COMMANDS):
         monkeypatch.setitem(sys.modules, name, module if name == COMMANDS else ModuleType(name))
     # Source-framework inference is always attempted; default it to "no
     # metadata" so no test touches the network unless it opts in explicitly.
@@ -81,8 +81,8 @@ def fake_poly(monkeypatch):
 
 @pytest.fixture
 def no_poly(monkeypatch):
-    """Make the poly import fail whether or not a real poly_core is installed."""
-    for name in ("poly_core", "poly_core.agenthub", COMMANDS):
+    """Make the poly import fail whether or not a real polyweaver is installed."""
+    for name in ("polyweaver", "polyweaver.agenthub", COMMANDS):
         monkeypatch.setitem(sys.modules, name, None)
 
 
@@ -206,7 +206,7 @@ def test_forced_poly_absent_fails(no_poly, plugin_sentinel, monkeypatch):
     monkeypatch.setenv(constants.ENV_AGENT_ENGINE, "poly")
     outcome = _plugin.install_agent(REPO, framework="qwenpaw")
     assert not outcome.ok
-    assert "poly-core is not installed" in outcome.error
+    assert "polyweaver is not installed" in outcome.error
     assert plugin_sentinel == []
 
 
@@ -266,7 +266,7 @@ def test_framework_inferred_from_repo_info(fake_poly, plugin_sentinel, monkeypat
 
 def test_explicit_framework_converts_from_repo_framework(fake_poly, plugin_sentinel, monkeypatch):
     """--framework is the install target: the repo's own framework stays the
-    source and poly-core is asked to convert, not to filter through the target
+    source and polyweaver is asked to convert, not to filter through the target
     layout."""
     monkeypatch.setattr(
         _poly, "AgentApi", lambda **kwargs: SimpleNamespace(repo_info=lambda *a: {"Framework": "ms-agent"})

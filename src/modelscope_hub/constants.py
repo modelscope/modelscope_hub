@@ -1537,8 +1537,8 @@ _env_register(
 )
 
 #: Engine selection for ``ms agent install``: ``auto`` tries the locally
-#: installed poly-core first and falls back to the agent plugin; ``poly``
-#: requires poly-core (no fallback); ``plugin`` keeps the pre-poly behaviour.
+#: installed polyweaver first and falls back to the agent plugin; ``poly``
+#: requires polyweaver (no fallback); ``plugin`` keeps the pre-poly behaviour.
 #: Read logic lives in :mod:`modelscope_hub.agent._poly`.
 ENV_AGENT_ENGINE: str = "MODELSCOPE_AGENT_ENGINE"
 DEFAULT_AGENT_ENGINE: str = "auto"
@@ -1546,7 +1546,7 @@ DEFAULT_AGENT_ENGINE: str = "auto"
 _env_register(
     ENV_AGENT_ENGINE,
     DEFAULT_AGENT_ENGINE,
-    "Install engine for 'ms agent install': auto (poly-core first, plugin fallback), poly, or plugin",
+    "Install engine for 'ms agent install': auto (polyweaver first, plugin fallback), poly, or plugin",
     "Core",
 )
 

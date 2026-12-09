@@ -566,10 +566,10 @@ def install_agent(
     token: str | None = None,
     cache_dir: str | None = None,
 ) -> InstallOutcome:
-    """Fetch or install *repo*'s agent through poly-core or its framework plugin.
+    """Fetch or install *repo*'s agent through polyweaver or its framework plugin.
 
     With no plugin pinned (``plugin_repo`` argument or
-    ``MODELSCOPE_AGENT_PLUGIN_REPO``), the local poly-core engine is tried
+    ``MODELSCOPE_AGENT_PLUGIN_REPO``), the local polyweaver engine is tried
     first; the plugin path below is the fallback. See
     :mod:`modelscope_hub.agent._poly` for the engine contract.
 
@@ -597,9 +597,9 @@ def install_agent(
     HubApi._parse_repo_id(repo)
 
     # Poly-first: with no plugin pinned by flag or environment, try the local
-    # poly-core engine before fetching any remote code. ``None`` means "not
+    # polyweaver engine before fetching any remote code. ``None`` means "not
     # handled" and falls through to the plugin path unchanged; an outcome is a
-    # final verdict. Imported here, not at module level: poly-core's hub bridge
+    # final verdict. Imported here, not at module level: polyweaver's hub bridge
     # imports this package back. See :mod:`modelscope_hub.agent._poly`.
     if plugin_repo is None and not (os.environ.get(constants.ENV_AGENT_PLUGIN_REPO) or "").strip():
         from ._poly import try_poly_install

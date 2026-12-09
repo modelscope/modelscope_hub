@@ -1,7 +1,7 @@
 # Copyright (c) Alibaba, Inc. and its affiliates.
 """Poly-first install engine for ``ms agent install``.
 
-When a locally installed ``poly_core`` (the PolyWeaver Python core) can handle
+When a locally installed ``polyweaver`` (the PolyWeaver Python core) can handle
 the agent's framework, ``ms agent install`` runs it instead of fetching and
 executing a remote plugin. The plugin path is kept intact as the fallback while
 the engine matures; deleting it is a later, separate change.
@@ -9,28 +9,28 @@ the engine matures; deleting it is a later, separate change.
 Three answers, deliberately distinct
 ------------------------------------
 :func:`try_poly_install` returns ``None`` to mean "not handled here, use the
-plugin" -- poly-core absent, framework unknown or unsupported, or (in ``auto``
+plugin" -- polyweaver absent, framework unknown or unsupported, or (in ``auto``
 mode) an unexpected crash before any verdict. It returns an ``InstallOutcome``
-when poly-core *did* run to a verdict: success, or a reported failure. A
-reported failure (non-zero exit) is final and never falls back: poly-core may
+when polyweaver *did* run to a verdict: success, or a reported failure. A
+reported failure (non-zero exit) is final and never falls back: polyweaver may
 already have written files, and letting the plugin retry on top could
 double-apply an install.
 
 Engine selection
 ----------------
 ``MODELSCOPE_AGENT_ENGINE`` picks the behaviour: ``auto`` (default) tries
-poly-core first and falls back to the plugin; ``poly`` requires poly-core and
+polyweaver first and falls back to the plugin; ``poly`` requires polyweaver and
 turns every "not handled" into a failure instead of a fallback; ``plugin``
-skips poly-core entirely (the pre-poly behaviour). An explicit ``--plugin-repo``
-or ``MODELSCOPE_AGENT_PLUGIN_REPO`` also skips poly-core: naming a plugin is a
+skips polyweaver entirely (the pre-poly behaviour). An explicit ``--plugin-repo``
+or ``MODELSCOPE_AGENT_PLUGIN_REPO`` also skips polyweaver: naming a plugin is a
 decision to run *that* plugin, not a suggestion.
 
 Import discipline
 -----------------
-poly-core is imported lazily through :func:`importlib.import_module`, never at
+polyweaver is imported lazily through :func:`importlib.import_module`, never at
 module import time: it is an optional companion, and its own hub bridge imports
 ``modelscope_hub`` back, so a top-level import here would be circular. Nothing
-in this module requires poly-core to be installed for the hub to work.
+in this module requires polyweaver to be installed for the hub to work.
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ logger = logging.getLogger("modelscope_hub.agent")
 #: from the plugin entry names so the CLI can say which engine ran.
 POLY_OPERATION = "poly_download"
 
-_COMMANDS_MODULE = "poly_core.agenthub._commands"
+_COMMANDS_MODULE = "polyweaver.agenthub._commands"
 _ENGINES = ("auto", "poly", "plugin")
 
 
@@ -70,7 +70,7 @@ def _not_handled(engine: str, reason: str) -> InstallOutcome | None:
     """Map a "poly cannot do this" reason to the engine's contract."""
     if engine == "poly":
         return InstallOutcome(ok=False, error=reason, operation=POLY_OPERATION, exit_code=1)
-    logger.debug("poly-core not used: %s", reason)
+    logger.debug("polyweaver not used: %s", reason)
     return None
 
 
@@ -85,7 +85,7 @@ def _infer_framework(repo: str, config: HubConfig) -> str | None:
     try:
         info = AgentApi(endpoint=config.endpoint, token=config.token).repo_info(owner, name)
     except Exception as exc:
-        logger.debug("poly-core framework inference failed for %s: %s", repo, exc)
+        logger.debug("polyweaver framework inference failed for %s: %s", repo, exc)
         return None
     if not isinstance(info, dict):
         return None
@@ -103,15 +103,15 @@ def try_poly_install(
     endpoint: str | None = None,
     token: str | None = None,
 ) -> InstallOutcome | None:
-    """Try to install *repo* with the local poly-core engine.
+    """Try to install *repo* with the local polyweaver engine.
 
     ``None`` means the caller should continue with the plugin path; an
     :class:`InstallOutcome` is a final verdict (see the module docstring).
 
-    ``local_dir`` maps to poly-core's workspace-root override: omitted, the
+    ``local_dir`` maps to polyweaver's workspace-root override: omitted, the
     agent lands in the framework's own default workspace -- this is an install,
     not a fetch-only staging transport. ``yes`` / ``force`` / ``quiet`` are
-    deliberately not forwarded: poly-core's download has its own safety
+    deliberately not forwarded: polyweaver's download has its own safety
     semantics (backup before overwrite, merge instead of clobber) and no
     matching switches.
     """
@@ -122,12 +122,12 @@ def try_poly_install(
     try:
         commands = importlib.import_module(_COMMANDS_MODULE)
     except ImportError:
-        return _not_handled(engine, "poly-core is not installed; install it or use the agent plugin.")
+        return _not_handled(engine, "polyweaver is not installed; install it or use the agent plugin.")
 
     config = HubConfig(endpoint=endpoint, token=token)
 
     # ``framework`` is the install *target* (the plugin path's --framework
-    # semantics). poly-core's download takes the repo's own framework as the
+    # semantics). polyweaver's download takes the repo's own framework as the
     # source and runs the IR conversion only when ``target`` differs, so the
     # source is inferred even when a target is given: an override must convert
     # assets, not merely filter them through the target's layout. When the
@@ -160,20 +160,20 @@ def try_poly_install(
         if engine == "poly":
             return InstallOutcome(
                 ok=False,
-                error=f"poly-core install failed: {exc.__class__.__name__}: {exc}",
+                error=f"polyweaver install failed: {exc.__class__.__name__}: {exc}",
                 operation=POLY_OPERATION,
                 exit_code=1,
             )
-        logger.warning("poly-core install raised %s; falling back to the agent plugin.", exc)
+        logger.warning("polyweaver install raised %s; falling back to the agent plugin.", exc)
         return None
 
     rc = int(rc or 0)
     if rc != 0:
-        # poly-core ran to a verdict and may already have written files; a
+        # polyweaver ran to a verdict and may already have written files; a
         # plugin retry on top could double-apply, so this failure is final.
         return InstallOutcome(
             ok=False,
-            error=f"poly-core download reported failure (exit {rc}); see its output above.",
+            error=f"polyweaver download reported failure (exit {rc}); see its output above.",
             operation=POLY_OPERATION,
             exit_code=rc,
         )

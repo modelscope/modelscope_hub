@@ -107,7 +107,7 @@ def _clean_env(monkeypatch):
     monkeypatch.setattr(constants, "AGENT_PLUGIN_TRUSTED_OWNERS", frozenset({TRUSTED, "modelscope"}))
     monkeypatch.delenv(constants.ENV_AGENT_PLUGIN_REPO, raising=False)
     # This file tests the plugin path; pin the engine so a locally installed
-    # poly-core cannot intercept (the poly dispatch has its own test file).
+    # polyweaver cannot intercept (the poly dispatch has its own test file).
     monkeypatch.setenv(constants.ENV_AGENT_ENGINE, "plugin")
     yield
     sys.modules.pop("cli_fake_plugin", None)
@@ -334,7 +334,7 @@ def test_poly_engine_reports_itself(monkeypatch):
     )
     code, out, _ = run_cli(["agent", "install", "-r", AGENT_REPO])
     assert code == 0
-    assert "engine: poly-core" in out
+    assert "engine: polyweaver" in out
     assert f"Installed {AGENT_REPO}" in out
 
     code, out, _ = run_cli(["agent", "install", "-r", AGENT_REPO, "-q"])
