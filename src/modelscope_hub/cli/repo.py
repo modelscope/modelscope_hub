@@ -43,9 +43,7 @@ def _reject_misused_oauth_flags(args: argparse.Namespace) -> None:
         return
     repo_type = getattr(args, "repo_type", None)
     if repo_type != "studio":
-        raise ValueError(
-            f"The --oauth-* flags only apply to studio repositories (got --repo-type {repo_type})."
-        )
+        raise ValueError(f"The --oauth-* flags only apply to studio repositories (got --repo-type {repo_type}).")
     if has_details and not has_enabled:
         raise ValueError(
             "The --oauth-* flags only take effect together with an explicit "

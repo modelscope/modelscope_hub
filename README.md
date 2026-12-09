@@ -855,7 +855,7 @@ ms-hub cache clear --repo-type model --dry-run
 
 ### `ms-hub agent`
 
-Remote agent repositories: raw file transfer (`download`, `upload`, `list`) and plugin-driven `install`.
+Remote agent repositories: raw file transfer (`download`, `upload`, `list`) and framework-aware `install` (local poly-core first, plugin fallback).
 
 ```bash
 ms-hub agent download -r user/my-agent --local-dir ./my-agent   # download raw files
@@ -865,7 +865,7 @@ ms-hub agent install  -r user/my-agent                          # install into t
 
 `download` / `upload` / `list` transfer files as-is, with **no framework awareness**.
 
-`install` is different: it fetches an official plugin and hands the agent id to it, leaving every framework decision to the plugin. See [`ms-hub agent install`](#ms-hub-agent-install) for the details and the security model.
+`install` is different: it tries a local poly-core (PolyWeaver) installation first, and otherwise fetches an official plugin and hands the agent id to it, leaving every framework decision to the engine. See [`ms-hub agent install`](#ms-hub-agent-install) for the details and the security model.
 
 > **Framework-aware operations** (cross-framework `convert`, `watch`/bidirectional sync, `status`, `backups`, `restore`, `stop`) live in **[modelscope-agent](https://github.com/modelscope/ms-agent)** — use `ms-agent agent ...` instead. For example, to download and convert in one step: `ms-agent agent download -f qoder -r user/my-agent --target-framework qwenpaw`.
 
@@ -905,7 +905,9 @@ ms-hub agent upload -r user/my-agent --local-dir ./my-agent --dry-run
 
 #### `ms-hub agent install`
 
-Download an agent and hand it to its **framework plugin**. A plugin with an `install` entry point places the agent into the framework's workspace; one that only transports bytes writes the repository's files into a destination directory and leaves placement to whatever runs next. The command reports which happened (`Installed …` vs `Fetched …`).
+Download an agent and install it through the local **poly-core** engine or its **framework plugin**. A plugin with an `install` entry point places the agent into the framework's workspace; one that only transports bytes writes the repository's files into a destination directory and leaves placement to whatever runs next. The command reports which happened (`Installed …` vs `Fetched …`).
+
+**Poly-first**: when a local `poly_core` (PolyWeaver) installation can handle the agent's framework, it runs instead of the remote plugin — no plugin code is downloaded or executed. The plugin fallback is transitional: it stays while the engine matures and will be removed once poly-core is stable. `MODELSCOPE_AGENT_ENGINE` selects the behaviour: `auto` (default, poly first with plugin fallback), `poly` (poly only, no fallback), `plugin` (pre-poly behaviour). Pinning a plugin with `--plugin-repo` or `MODELSCOPE_AGENT_PLUGIN_REPO` always skips poly. A poly run prints `engine: poly-core …`; its reported failure is final and does not retry through the plugin.
 
 ```bash
 ms-hub agent install -r user/my-agent
@@ -915,13 +917,13 @@ ms-hub agent install -r user/my-agent
 |--------|----------|-------------|
 | `-r, --repo REPO` | yes | Agent repository to install (`owner/name`) |
 | `--plugin-revision REV` | no | Plugin revision (default: `master`; pin a tag for reproducible installs) |
-| `-n, --name NAME` | no | Sub-agent name, passed through to the plugin |
-| `--framework FW` | no | Override the plugin's framework detection |
-| `--local-dir DIR` | no | Where the agent repository is **downloaded**, not where it is installed. Omitted, downloads go to `$MODELSCOPE_CACHE/agent/agent-staging/<owner>--<name>-<timestamp>/` and are cleaned up on success |
-| `--dry-run` | no | Ask the plugin to report instead of change anything. The plugin is still downloaded, imported and run — only its writes are suppressed |
-| `-y, --yes` / `--force` / `-q, --quiet` | no | Passed through to the plugin |
+| `-n, --name NAME` | no | Sub-agent name, passed through to the engine |
+| `--framework FW` | no | Target framework: poly-core converts the repo's assets to it; on the plugin path it overrides framework detection |
+| `--local-dir DIR` | no | Plugin path: where the agent repository is **downloaded**, not where it is installed. Omitted, downloads go to `$MODELSCOPE_CACHE/agent/agent-staging/<owner>--<name>-<timestamp>/` and are cleaned up on success. Poly path: overrides the framework workspace root itself |
+| `--dry-run` | no | Report instead of writing. Poly path: poly-core prints its plan. Plugin path: the plugin is still downloaded, imported and run — only its writes are suppressed |
+| `-y, --yes` / `--force` / `-q, --quiet` | no | Plugin path: passed through to the plugin. Poly path: only `--quiet` applies (suppresses hub output; poly-core prints its own) |
 
-Exit codes: `0` success, `2` a gate refused or the command line is wrong, otherwise **the plugin's own code** — the install layer uses `3` (already exists), `4` (refused to overwrite), `5` (install or self-check failed), `6` (framework mismatch).
+Exit codes: `0` success, `2` a gate refused or the command line is wrong, otherwise **the engine's own code** — the plugin install layer uses `3` (already exists), `4` (refused to overwrite), `5` (install or self-check failed), `6` (framework mismatch); the poly path passes poly-core's exit code through.
 
 ##### Supported scope
 
@@ -1177,6 +1179,13 @@ Token is persisted locally after `ms-hub login` and auto-loaded in subsequent se
 | `MODELSCOPE_UPLOAD_BLOB_READ_TIMEOUT_SECONDS` | `3600` | Blob upload read timeout (seconds) |
 
 Capacity thresholds are advisory and emit warnings without blocking upload. Structural errors (invalid paths, missing inputs, changed files) still fail immediately, while the server's per-commit action ceiling is always enforced by splitting. A manual rerun retries every file not marked committed, including files whose previous run ended with a non-retryable error.
+
+**Agent:**
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MODELSCOPE_AGENT_ENGINE` | `auto` | Install engine for `ms agent install`: `auto` (local poly-core first, plugin fallback), `poly` (poly-core only), `plugin` (remote plugin only) |
+| `MODELSCOPE_AGENT_PLUGIN_REPO` | `modelscope/agent-hub-plugin` | Model repository id (`owner/name`) of the agent plugin; setting it skips poly-core |
 
 **Logging:**
 
