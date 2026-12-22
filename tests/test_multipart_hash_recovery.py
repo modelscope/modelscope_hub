@@ -689,7 +689,7 @@ def test_scan_publication_precedes_any_part(mirror):
     mirror.api.upload_file("owner/repo", "model", data, "weights.bin", disable_tqdm=True)
 
 
-def test_all_local_modules_and_upload_shims_import_offline(mirror, monkeypatch):
+def test_all_local_modules_import_offline(mirror):
     root = Path(source_module.__file__).parent
     imported, optional_missing = [], []
     for path in root.rglob("*.py"):
@@ -703,12 +703,48 @@ def test_all_local_modules_and_upload_shims_import_offline(mirror, monkeypatch):
                 optional_missing.append((name, error.name))
                 continue
             raise
+    assert imported
+    print(f"Imported {len(imported)} local modules; optional missing: {optional_missing}")
+
+
+def _import_local_upload_shims(root, monkeypatch):
     shim_root = root.parents[2] / "modelscope"
+    if not (shim_root / "modelscope" / "hub").is_dir():
+        pytest.skip("Local modelscope SDK source is not available for cross-repository shim checks")
     monkeypatch.syspath_prepend(str(shim_root))
     for name in ("modelscope.hub.api", "modelscope.hub.snapshot_download", "modelscope.hub.file_download"):
         module = importlib.import_module(name)
         assert Path(module.__file__).resolve().is_relative_to(shim_root)
-    print(f"Imported {len(imported)} local modules and 3 local shims; optional missing: {optional_missing}")
+
+
+def test_local_upload_shims_import_offline(mirror, monkeypatch):
+    _import_local_upload_shims(Path(source_module.__file__).parent, monkeypatch)
+
+
+def test_local_upload_shims_skip_when_sdk_source_is_missing(tmp_path, monkeypatch):
+    """没有相邻 SDK 时仅跳过跨仓库检查，不发起 SDK 导入。"""
+    root = tmp_path / "hub" / "src" / "modelscope_hub"
+
+    def unexpected_import(name):
+        raise AssertionError(f"Unexpected SDK import: {name}")
+
+    monkeypatch.setattr(importlib, "import_module", unexpected_import)
+    with pytest.raises(pytest.skip.Exception, match="Local modelscope SDK source is not available"):
+        _import_local_upload_shims(root, monkeypatch)
+
+
+def test_local_upload_shims_do_not_hide_broken_sdk_imports(tmp_path, monkeypatch):
+    """相邻 SDK 已存在时，其内部缺失依赖必须继续报错。"""
+    root = tmp_path / "hub" / "src" / "modelscope_hub"
+    (tmp_path / "modelscope" / "modelscope" / "hub").mkdir(parents=True)
+
+    def broken_import(name):
+        raise ModuleNotFoundError("Missing SDK dependency", name="broken_sdk_dependency")
+
+    monkeypatch.setattr(importlib, "import_module", broken_import)
+    with pytest.raises(ModuleNotFoundError) as info:
+        _import_local_upload_shims(root, monkeypatch)
+    assert info.value.name == "broken_sdk_dependency"
 
 
 # --- Phase B: settle barrier, auto fallback, Retry-After cap ---------------
