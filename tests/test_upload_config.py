@@ -43,6 +43,70 @@ def _run_constants(
     )
 
 
+def test_multipart_release_defaults_and_registration() -> None:
+    names = (
+        "UPLOAD_MULTIPART_MODE",
+        "UPLOAD_MULTIPART_THRESHOLD_BYTES",
+        "UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES",
+        "UPLOAD_MULTIPART_PART_SIZE",
+        "UPLOAD_MULTIPART_TRUSTED_ORIGINS",
+        "UPLOAD_MULTIPART_MAX_CONCURRENT_REQUESTS",
+        "UPLOAD_MULTIPART_PART_WORKERS",
+        "UPLOAD_MULTIPART_HASH_WORKERS",
+        "UPLOAD_MULTIPART_CONTROL_READ_TIMEOUT_SECONDS",
+        "UPLOAD_MULTIPART_COMPLETE_SETTLE_SECONDS",
+    )
+    values = json.loads(_run_constants(*names, "ENV_REGISTRY", "__all__").stdout)
+    expected = ("auto", 64 * 1024**2, 0, "0", "", 8, 4, 2, 300, 15)
+    assert {name: values[name] for name in names} == dict(zip(names, expected))
+    registry = {item["name"]: item for item in values["ENV_REGISTRY"]}
+    for name, default in (
+        ("MODELSCOPE_UPLOAD_MULTIPART_MODE", "auto"),
+        ("MODELSCOPE_UPLOAD_MULTIPART_THRESHOLD", "64MiB"),
+        ("MODELSCOPE_UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES", "0"),
+    ):
+        assert registry[name]["default"] == default
+        assert registry[name]["category"] == "Upload"
+    assert set(names) | {"SHA256_LIBCRYPTO_PATH"} <= set(values["__all__"])
+
+
+@pytest.mark.parametrize("mode", ["off", "auto", "required", ""])
+def test_multipart_mode_environment_override(mode: str) -> None:
+    values = json.loads(_run_constants("UPLOAD_MULTIPART_MODE", env={"MODELSCOPE_UPLOAD_MULTIPART_MODE": mode}).stdout)
+    assert values["UPLOAD_MULTIPART_MODE"] == (mode or "auto")
+
+
+@pytest.mark.parametrize("raw, expected", [("0", 0), ("1MiB", 1024**2), ("128MiB", 128 * 1024**2)])
+def test_multipart_size_policies_accept_zero_and_units(raw: str, expected: int) -> None:
+    result = _run_constants(
+        "UPLOAD_MULTIPART_THRESHOLD_BYTES",
+        "UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES",
+        env={
+            "MODELSCOPE_UPLOAD_MULTIPART_THRESHOLD": raw,
+            "MODELSCOPE_UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES": raw,
+        },
+    )
+    assert set(json.loads(result.stdout).values()) == {expected}
+    assert "is invalid" not in result.stderr
+
+
+@pytest.mark.parametrize("raw", ["-1", "invalid"])
+def test_invalid_multipart_size_policies_warn_and_keep_defaults(raw: str) -> None:
+    result = _run_constants(
+        "UPLOAD_MULTIPART_THRESHOLD_BYTES",
+        "UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES",
+        env={
+            "MODELSCOPE_UPLOAD_MULTIPART_THRESHOLD": raw,
+            "MODELSCOPE_UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES": raw,
+        },
+    )
+    assert json.loads(result.stdout) == {
+        "UPLOAD_MULTIPART_THRESHOLD_BYTES": 64 * 1024**2,
+        "UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES": 0,
+    }
+    assert "is invalid" in result.stderr
+
+
 def test_upload_timeout_defaults_are_explicit() -> None:
     result = _run_constants(
         "UPLOAD_BLOB_CONNECT_TIMEOUT_SECONDS",

@@ -9,6 +9,7 @@ exported alongside it provide structured return types for type-checked code.
 
 from __future__ import annotations
 
+from ._aigc_weights import WeightIdentity, preupload_aigc_weights
 from ._cache_manager import resolve_cached_snapshot
 from ._download import ProgressCallback, TqdmCallback
 from .agent_idp import (
@@ -88,6 +89,8 @@ __all__ = [
     "set_default_config",
     "get_cache_root",
     "resolve_cached_snapshot",
+    "preupload_aigc_weights",
+    "WeightIdentity",
     # Enums
     "AigcModelType",
     "DatasetCategory",

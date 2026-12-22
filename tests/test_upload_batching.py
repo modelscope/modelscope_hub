@@ -33,6 +33,8 @@ from modelscope_hub.errors import (
 
 def _make_manager() -> tuple[UploadManager, MagicMock]:
     client = MagicMock()
+    client.endpoint = "https://example.test"
+    client.token = "offline-test-identity"
     client.create_commit.return_value = {"ok": True}
 
     def validate_blobs(*, repo_id: str, repo_type: str, objects: list[dict]) -> dict[str, str]:

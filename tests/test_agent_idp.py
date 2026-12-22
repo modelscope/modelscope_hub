@@ -49,6 +49,27 @@ class TestAgentIdpOpenApi:
         assert call["json"]["public_key"] == public_jwk
         assert call["headers"]["Authorization"] == "Bearer test-token"
 
+    @pytest.mark.parametrize("agent_name", [None, "", " \t\n", 1, True, b"builder", [], {}])
+    def test_create_identity_rejects_invalid_agent_name_before_http(self, client, public_jwk, agent_name):
+        with patch.object(client._session, "request") as request:
+            with pytest.raises(InvalidParameter, match="agent_name must be a non-empty string"):
+                client.create_agent_identity({"agent_name": agent_name, "public_key": public_jwk})
+        request.assert_not_called()
+
+    def test_create_identity_requires_agent_name_before_http(self, client, public_jwk):
+        with patch.object(client._session, "request") as request:
+            with pytest.raises(InvalidParameter, match="agent_name must be a non-empty string"):
+                client.create_agent_identity({"public_key": public_jwk})
+        request.assert_not_called()
+
+    @pytest.mark.parametrize("agent_name", ["builder", " builder "])
+    def test_create_identity_preserves_valid_agent_name(self, client, public_jwk, agent_name):
+        payload = {"agent_name": agent_name, "public_key": public_jwk}
+        with patch.object(client._session, "request", return_value=_response({"agent_id": "agent-1"})) as request:
+            client.create_agent_identity(payload)
+        assert request.call_args.kwargs["json"]["agent_name"] == agent_name
+        assert payload["agent_name"] == agent_name
+
     def test_update_and_key_reset_use_spec_methods(self, client, public_jwk):
         with patch.object(client._session, "request", side_effect=[_response({}), _response({})]) as request:
             client.update_agent_identity("agent-1", {"description": "updated"})

@@ -95,6 +95,13 @@ class UploadCommand(CLICommand):
             help="Disable progress bars.",
         )
         p.add_argument(
+            "--multipart",
+            dest="multipart",
+            choices=["off", "auto", "required"],
+            default=None,
+            help="Resumable multipart for eligible LFS files; overrides MODELSCOPE_UPLOAD_MULTIPART_MODE.",
+        )
+        p.add_argument(
             "--sync",
             dest="sync_remote_repo",
             action="store_true",
@@ -129,6 +136,7 @@ class UploadCommand(CLICommand):
                 commit_description=self.args.commit_description,
                 revision=self.args.revision,
                 disable_tqdm=self.args.disable_tqdm,
+                **self._multipart_kwargs(),
             )
             success("Upload complete.")
             return
@@ -149,11 +157,17 @@ class UploadCommand(CLICommand):
             use_cache=self.args.use_cache,
             disable_tqdm=self.args.disable_tqdm,
             sync_remote_repo=self.args.sync_remote_repo,
+            **self._multipart_kwargs(),
         )
         if result is None:
             success("All files already committed, nothing to upload.")
         else:
             success("Folder upload complete.")
+
+    def _multipart_kwargs(self) -> dict:
+        """Only an explicit flag overrides MODELSCOPE_UPLOAD_MULTIPART_MODE."""
+        mode = getattr(self.args, "multipart", None)
+        return {"multipart": mode} if mode is not None else {}
 
     def _resolve_paths(self) -> tuple[str, str | None]:
         """Resolve local_path and path_in_repo with legacy smart defaults."""
