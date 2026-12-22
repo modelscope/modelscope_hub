@@ -1169,14 +1169,14 @@ Token is persisted locally after `ms-hub login` and auto-loaded in subsequent se
 | `MODELSCOPE_UPLOAD_MAX_FILE_COUNT` | `100000` | Advisory total file-count warning threshold; uploads continue above it |
 | `MODELSCOPE_UPLOAD_MAX_FILES_PER_DIRECTORY` | `50000` | Advisory per-directory file-count warning threshold |
 | `MODELSCOPE_UPLOAD_NORMAL_FILES_TOTAL_SIZE_MB` | `500` | Advisory total inline-file size warning threshold (MB) |
-| `MODELSCOPE_UPLOAD_LFS_FORCE_THRESHOLD` | `1MiB` | Route larger non-metadata files through LFS; accepts byte-unit suffixes |
+| `MODELSCOPE_UPLOAD_LFS_FORCE_THRESHOLD` | `64KiB` | Route larger non-metadata files through LFS; accepts byte-unit suffixes |
 | `MODELSCOPE_UPLOAD_COMMIT_BATCH_MAX_OPERATIONS` | `256` | Target actions per commit, clamped to the server hard ceiling |
 | `MODELSCOPE_UPLOAD_COMMIT_MAX_INLINE_BYTES` | `8MiB` | Estimated commit request-body budget used as the secondary batch constraint |
 | `MODELSCOPE_UPLOAD_COMMIT_MAX_ATTEMPTS` | `5` | Maximum attempts for one transient commit failure |
 | `MODELSCOPE_UPLOAD_BLOB_CONNECT_TIMEOUT_SECONDS` | `30` | Blob upload connect timeout (seconds) |
 | `MODELSCOPE_UPLOAD_BLOB_READ_TIMEOUT_SECONDS` | `3600` | Blob upload read timeout (seconds) |
-| `MODELSCOPE_UPLOAD_MULTIPART_MODE` | `off` | Resumable multipart mode: `off`, `auto`, or `required` |
-| `MODELSCOPE_UPLOAD_MULTIPART_THRESHOLD` | `64MiB` | Minimum eligible LFS source size for multipart upload |
+| `MODELSCOPE_UPLOAD_MULTIPART_MODE` | `auto` | Resumable multipart mode: `off`, `auto`, or `required`; explicit API/CLI options override this value |
+| `MODELSCOPE_UPLOAD_MULTIPART_THRESHOLD` | `64MiB` | Minimum eligible repository LFS source size; `0` enables multipart for every non-empty eligible LFS source; does not apply to LoRA weight pre-uploads |
 | `MODELSCOPE_UPLOAD_MULTIPART_PART_SIZE` | `0` | Requested part size; `0` uses the server plan |
 | `MODELSCOPE_UPLOAD_MULTIPART_TRUSTED_ORIGINS` | — | Comma-separated additional exact HTTPS Mirror origins |
 | `MODELSCOPE_UPLOAD_MULTIPART_MAX_CONCURRENT_REQUESTS` | `8` | Total multipart and ordinary blob request slots per enabled call |
@@ -1192,10 +1192,14 @@ Token is persisted locally after `ms-hub login` and auto-loaded in subsequent se
 | `MODELSCOPE_UPLOAD_MULTIPART_MAX_RETRY_AFTER_SECONDS` | `60` | Longest multipart Retry-After delay honored (seconds) |
 | `MODELSCOPE_UPLOAD_MULTIPART_CONTROL_READ_TIMEOUT_SECONDS` | `300` | Read timeout for multipart init/status/complete requests (seconds); the server allows 240 s |
 | `MODELSCOPE_UPLOAD_MULTIPART_COMPLETE_SETTLE_SECONDS` | `15` | Wait between status polls after an uncertain complete outcome (seconds) |
-| `MODELSCOPE_UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES` | `256MiB` | Largest source `auto` mode uploads with the pure Python hash engine; larger sources use the ordinary blob PUT (`required` only warns) |
+| `MODELSCOPE_UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES` | `0` | Optional pure Python size limit; `0` disables it. A positive limit makes `auto` use ordinary blob PUT above that size; `required` only warns |
 | `MODELSCOPE_SHA256_LIBCRYPTO_PATH` | — | Absolute path of a libcrypto shared library for the native SHA256 prefix engine; when unset, common system libraries are probed |
 
-Resumable multipart is pre-release and disabled by default. It applies to eligible model/dataset LFS sources (`MODELSCOPE_UPLOAD_MULTIPART_THRESHOLD` or larger) and to LoRA weight pre-uploads from the compat `create_model` / `create_model_tag` AIGC path, and preserves the existing commit pipeline. Every session runs status-first, initializes only on `UPLOAD_NOT_FOUND`, sends only pending or dirty parts, and completes once; a rerun resumes from the local state hint and never re-sends confirmed parts. The whole-file and part digests use Python's `hashlib`; the protocol-required SHA256 prefix state uses a native libcrypto engine (located automatically or through `MODELSCOPE_SHA256_LIBCRYPTO_PATH`, accepted only after a self-test) and falls back to a pure Python engine that is thousands of times slower. No additional Python dependencies or persistent hash caches are used. `auto` falls back to the ordinary blob PUT when the Mirror rejects multipart before any part exists or when the pure Python engine would hash a source above `MODELSCOPE_UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES`; `required` raises instead of falling back. Service interoperability, full regression, and throughput/RSS validation remain release gates.
+Resumable multipart defaults to `auto`. Eligible repository LFS sources at least 64 MiB use multipart; smaller files keep the ordinary path. The repository threshold can be set to `0` and does not apply to LoRA weight pre-uploads from the compat `create_model` / `create_model_tag` AIGC path. Explicit `multipart="off"` or `--multipart off` keeps the legacy behavior. `required` disables capability fallback but still respects the repository size threshold. Every session runs status-first, initializes only on `UPLOAD_NOT_FOUND`, sends only pending or dirty parts, and confirms completion before the existing commit or model/tag creation flow.
+
+The whole-file and part digests use Python's `hashlib`; SHA256 prefix state uses a self-tested native libcrypto engine and falls back to pure Python when unavailable. There is no default pure Python file-size limit; a positive `MODELSCOPE_UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES` opts into a performance guard. Pure Python is much slower, so production-sized throughput tests should verify the native engine. `auto` falls back only on `FEATURE_UNAVAILABLE` before multipart work is admitted; repository blobs use ordinary PUT and compat weights use legacy pre-upload. Other errors remain subject to protocol validation and bounded recovery. Service interoperability, full regression, and throughput/RSS validation remain release gates.
+
+For pre-release testing, configure `MODELSCOPE_ENDPOINT=https://pre.modelscope.cn` and `MODELSCOPE_UPLOAD_MULTIPART_TRUSTED_ORIGINS=https://pre-lfs.modelscope.cn` before importing the SDK. Keep the release defaults for the main acceptance run; use `MODELSCOPE_UPLOAD_MULTIPART_THRESHOLD=0` only for an additional all-size LFS coverage run. Trusted origins are exact HTTPS entries, not wildcard domains. These settings select client behavior and do not enable the server-side feature switch.
 
 Capacity thresholds are advisory and emit warnings without blocking upload. Structural errors (invalid paths, missing inputs, changed files) still fail immediately, while the server's per-commit action ceiling is always enforced by splitting. A manual rerun retries every file not marked committed, including files whose previous run ended with a non-retryable error.
 

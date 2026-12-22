@@ -116,6 +116,13 @@ class TestGetModelFilesLegacyCompat:
 
 
 class TestCreateModelLegacyCompat:
+    @pytest.fixture(autouse=True)
+    def legacy_preupload_mode(self, monkeypatch):
+        """验证显式 off 模式的历史预传；auto/required 由 multipart 测试覆盖。"""
+        from modelscope_hub import constants
+
+        monkeypatch.setattr(constants, "UPLOAD_MULTIPART_MODE", "off")
+
     def test_aigc_model_uses_dedicated_endpoint_and_payload(self):
         api = LegacyHubApi(endpoint="https://modelscope.cn", token="ms-test")
         aigc_model = _FakeAigcModel()

@@ -445,9 +445,40 @@ def test_backend_throughput():
         warnings.warn(f"libcrypto prefix hashing only reached {mib_per_second:.0f} MiB/s", stacklevel=2)
 
 
+@pytest.mark.parametrize("mode", ["auto", "required"])
+def test_settings_candidate_has_no_default_pure_python_size_limit(mode):
+    settings = replace(
+        MultipartSettings.load("https://example.test", override="off"), mode=mode, threshold=1, pure_python_max=0
+    )
+    assert settings.hash_backend == "python"
+    assert settings.candidate("model", 1024**4, "large.bin")
+
+
+@pytest.mark.parametrize("mode", ["auto", "required"])
+@pytest.mark.parametrize("repo_type", ["model", "dataset", "studio", "skill", "agent"])
+def test_settings_zero_threshold_accepts_any_nonempty_supported_source(mode, repo_type):
+    settings = replace(
+        MultipartSettings.load("https://example.test", override="off"), mode=mode, threshold=0, pure_python_max=0
+    )
+    for source in (b"x", "small.bin", Path("small.bin")):
+        assert settings.candidate(repo_type, 1, source)
+    assert not settings.candidate(repo_type, 0, b"")
+    assert not replace(settings, mode="off").candidate(repo_type, 1, b"x")
+    assert not settings.candidate("unknown", 1, b"x")
+
+
+def test_settings_candidate_keeps_default_repository_size_routing():
+    settings = replace(MultipartSettings.load("https://example.test", override="off"), mode="auto")
+    assert settings.threshold == 64 * 1024**2
+    assert not settings.candidate("model", settings.threshold - 1, "small.bin")
+    assert settings.candidate("model", settings.threshold, "large.bin")
+
+
 def test_settings_candidate_skips_large_files_on_pure_python(monkeypatch):
-    settings = replace(MultipartSettings.load("https://example.test"), mode="auto", threshold=1, pure_python_max=1024)
-    assert settings.hash_backend == "python"  # mode off never probes the engine
+    settings = replace(
+        MultipartSettings.load("https://example.test", override="off"), mode="auto", threshold=1, pure_python_max=1024
+    )
+    assert settings.hash_backend == "python"
     assert settings.candidate("model", 1024, b"x" * 1024)
     records = _warning_records(monkeypatch, "modelscope_hub._multipart_config")
     assert not settings.candidate("model", 4096, b"x" * 4096)

@@ -24,6 +24,8 @@ from modelscope_hub.errors import NetworkError, StorageError
 def _make_manager() -> tuple[UploadManager, MagicMock, list[str]]:
     """Manager whose blob PUTs are recorded by oid."""
     client = MagicMock()
+    client.endpoint = "https://example.test"
+    client.token = "offline-test-identity"
     client.create_commit.return_value = {"ok": True}
     put_oids: list[str] = []
     lock = threading.Lock()

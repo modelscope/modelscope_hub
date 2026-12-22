@@ -1236,11 +1236,15 @@ UPLOAD_RECOVERY_MAX_DELAY_SECONDS: int = _env_int(
     "UPLOAD_REACT_MAX_DELAY",
 )
 
-# Upload: resumable multipart (opt-in; the service is pre-release).
-_env_register("MODELSCOPE_UPLOAD_MULTIPART_MODE", "off", "Multipart mode: off, auto or required", "Upload")
-UPLOAD_MULTIPART_MODE: str = _env("MODELSCOPE_UPLOAD_MULTIPART_MODE") or "off"
+# Upload: resumable multipart.
+_env_register("MODELSCOPE_UPLOAD_MULTIPART_MODE", "auto", "Multipart mode: off, auto or required", "Upload")
+UPLOAD_MULTIPART_MODE: str = _env("MODELSCOPE_UPLOAD_MULTIPART_MODE") or "auto"
 UPLOAD_MULTIPART_THRESHOLD_BYTES: int = _env_bytes(
-    "MODELSCOPE_UPLOAD_MULTIPART_THRESHOLD", 64 * 1024**2, "Minimum LFS size for multipart upload", "Upload"
+    "MODELSCOPE_UPLOAD_MULTIPART_THRESHOLD",
+    64 * 1024**2,
+    "Minimum LFS size for multipart upload (0 removes the size threshold)",
+    "Upload",
+    allow_zero=True,
 )
 _env_register("MODELSCOPE_UPLOAD_MULTIPART_PART_SIZE", "0", "Requested part bytes (0 uses the server plan)", "Upload")
 UPLOAD_MULTIPART_PART_SIZE: str = _env("MODELSCOPE_UPLOAD_MULTIPART_PART_SIZE") or "0"
@@ -1301,9 +1305,10 @@ UPLOAD_MULTIPART_COMPLETE_SETTLE_SECONDS: int = _env_int(
 )
 UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES: int = _env_bytes(
     "MODELSCOPE_UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES",
-    256 * 1024**2,
-    "Largest file auto mode multipart-uploads with the pure Python hash engine",
+    0,
+    "Optional pure Python size limit for auto multipart upload (0 disables the limit)",
     "Upload",
+    allow_zero=True,
 )
 
 # Hashing: optional native libcrypto for exportable SHA256 prefix state.
@@ -1757,6 +1762,10 @@ __all__ = [
     "UPLOAD_MULTIPART_MAX_REINITIALIZATIONS",
     "UPLOAD_MULTIPART_MAX_TOKEN_REFRESHES",
     "UPLOAD_MULTIPART_MAX_RETRY_AFTER_SECONDS",
+    "UPLOAD_MULTIPART_CONTROL_READ_TIMEOUT_SECONDS",
+    "UPLOAD_MULTIPART_COMPLETE_SETTLE_SECONDS",
+    "UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES",
+    "SHA256_LIBCRYPTO_PATH",
     "UPLOAD_NORMAL_FILE_SIZE_TOTAL_LIMIT",
     "UPLOAD_NORMAL_FILES_TOTAL_SIZE_BYTES",
     "UPLOAD_PROGRESS_MIN_INTERVAL_SECONDS",

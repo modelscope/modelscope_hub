@@ -173,7 +173,7 @@ class MultipartSettings:
             and isinstance(data, (str, Path, bytes))
         ):
             return False
-        if self.hash_backend == "python" and size > self.pure_python_max:
+        if self.hash_backend == "python" and self.pure_python_max > 0 and size > self.pure_python_max:
             # The pure Python prefix engine hashes at well under 1 MiB/s; auto mode
             # keeps the ordinary PUT, required mode only warns.
             message = "Multipart prefix hashing runs on the slow pure Python engine for %d bytes."

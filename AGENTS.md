@@ -32,7 +32,7 @@ Changing any of the following files or symbols constitutes a change to the uploa
 - `src/modelscope_hub/errors.py`: `raise_for_status`, `_COMMIT_RETRYABLE_BUSINESS_CODES`, and HTTP/business-code mappings
 - `src/modelscope_hub/_legacy_api.py`: `create_commit`, including the HTTP 200 / `Success:false` check
 - `src/modelscope_hub/constants.py`: upload-related constants such as `UPLOAD_*` and `COMMIT_MAX_ACTIONS_PER_REQUEST`
-- Resumable multipart (opt-in, `MODELSCOPE_UPLOAD_MULTIPART_MODE`): `src/modelscope_hub/_multipart_*.py` (config, control, protocol, source, state, upload), `src/modelscope_hub/_aigc_weights.py` (LoRA weight pre-upload), and `src/modelscope_hub/utils/_sha256_state.py` (SHA256 prefix engine). Their invariants: status-first and initialize only on `UPLOAD_NOT_FOUND`; send only pending or dirty parts; `complete` once; a source that changes mid-run fails with `E2020` and sends no part; a `completed` response whose identity differs from the declared sha256/size is never success; the href origin must be the endpoint origin or an exact `MODELSCOPE_UPLOAD_MULTIPART_TRUSTED_ORIGINS` entry; the AIGC compat path (`compat/hub_api.py::_preupload_aigc_weights`) verifies the local file against `weight_sha256` / `weight_size` before any request and keeps the legacy single-stream pre-upload when the mode is `off`.
+- Resumable multipart (default `auto`, `MODELSCOPE_UPLOAD_MULTIPART_MODE`): `src/modelscope_hub/_multipart_*.py` (config, control, protocol, source, state, upload), `src/modelscope_hub/_aigc_weights.py` (LoRA weight pre-upload), and `src/modelscope_hub/utils/_sha256_state.py` (SHA256 prefix engine). Their invariants: status-first and initialize only on `UPLOAD_NOT_FOUND`; send only pending or dirty parts; `complete` once; a source that changes mid-run fails with `E2020` and sends no part; a `completed` response whose identity differs from the declared sha256/size is never success; the href origin must be the endpoint origin or an exact `MODELSCOPE_UPLOAD_MULTIPART_TRUSTED_ORIGINS` entry; the AIGC compat path (`compat/hub_api.py::_preupload_aigc_weights`) verifies the local file against `weight_sha256` / `weight_size` before any request and keeps the legacy single-stream pre-upload when the mode is `off`.
 
 ---
 
@@ -53,6 +53,13 @@ The following behavior must also be preserved:
 - **Recovery uses the same planner:** `_retry_failed_commits`, ReAct recovery, and simple retry must all use `_plan_result_batches` (and therefore the same `_plan_commit_batches`).
 - **`delete_files` batches independently:** split only at the hard limit of `2000`, not at `256`.
 - **`upload_file`:** one file and one commit per call; no batching and no tracker.
+
+### Multipart Default Strategy
+
+- `MODELSCOPE_UPLOAD_MULTIPART_MODE` defaults to `auto`; explicit API/CLI values override it, and `off` preserves the legacy transport.
+- Repository LFS sources use a default 64 MiB multipart threshold; `MODELSCOPE_UPLOAD_MULTIPART_THRESHOLD=0` removes this size threshold, not the inline-metadata or non-empty-source requirements. LoRA weight pre-uploads do not use the repository threshold.
+- `MODELSCOPE_UPLOAD_MULTIPART_PURE_PYTHON_MAX_BYTES=0` disables the optional pure Python size fallback by default. A positive value opts into that performance policy; native-engine self-tests remain mandatory.
+- Pre-release acceptance uses the release defaults with `https://pre.modelscope.cn` and the exact trusted origin `https://pre-lfs.modelscope.cn`. Additional all-size coverage may override the threshold to zero. Do not widen origin checks or weaken integrity, authentication, or bounded recovery to enable a feature.
 
 ### Routing Rules: LFS vs. Inline
 
