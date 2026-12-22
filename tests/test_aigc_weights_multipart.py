@@ -525,6 +525,40 @@ def test_compat_entries_keep_the_legacy_preupload_when_multipart_is_off(weights,
     assert "m_session_id" in {cookie.name for cookie in legacy["cookies"]}
 
 
+@pytest.mark.parametrize("entry", ["model", "tag"])
+@pytest.mark.parametrize("stage", ["status", "init"])
+def test_compat_entries_fall_back_to_legacy_preupload_when_multipart_is_unavailable(
+    weights, tmp_path, monkeypatch, entry, stage
+):
+    data = b"w" * (PART + 10)
+    sha = weights.add(data)
+    aigc = _CompatAigc(write(tmp_path, data), sha, len(data))
+    order = []
+    aigc.legacy_calls = mock.Mock(side_effect=lambda **kwargs: order.append("legacy_preupload"))
+    monkeypatch.setattr(constants, "UPLOAD_MULTIPART_MODE", "auto")
+    weights.hook = lambda request, action, number, oid: (
+        fault(request, "FEATURE_UNAVAILABLE", action, status=400) if action == stage else None
+    )
+
+    def create(body):
+        order.append("create")
+
+    monkeypatch.setattr(weights.api.legacy, "create_aigc_model", create)
+    monkeypatch.setattr(weights.api.legacy, "create_aigc_model_tag", create)
+    compat = _compat(weights)
+    if entry == "model":
+        compat.create_model("owner/lora", aigc_model=aigc, visibility=1)
+        assert aigc.upload_to_repo.call_count == 1
+    else:
+        compat.create_model_tag("owner/lora", "v1.0", aigc_model=aigc)
+    assert order == ["legacy_preupload", "create"]
+    legacy = aigc.legacy_calls.call_args.kwargs
+    assert legacy["endpoint"] == weights.api._config.endpoint and legacy["headers"] == {}
+    assert "m_session_id" in {cookie.name for cookie in legacy["cookies"]}
+    assert actions(weights) == (["status"] if stage == "status" else ["status", "init"])
+    assert "part" not in actions(weights) and "complete" not in actions(weights)
+
+
 @pytest.mark.parametrize("field", ["weight_sha256", "weight_size"])
 @pytest.mark.parametrize("entry", ["model", "tag"])
 def test_compat_entries_reject_identity_mismatch_before_any_request(weights, tmp_path, monkeypatch, field, entry):

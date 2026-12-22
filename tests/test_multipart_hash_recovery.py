@@ -864,6 +864,20 @@ def test_auto_mode_falls_back_to_ordinary_put_before_any_part(mirror, monkeypatc
     assert mirror.commits[0]["sha256"] == sha
 
 
+def test_auto_mode_falls_back_when_init_reports_feature_unavailable(mirror, monkeypatch):
+    monkeypatch.setattr(constants, "UPLOAD_MULTIPART_MODE", "auto")
+    data = payload()
+    sha = mirror.add(data, initialized=False)
+    mirror.hook = lambda request, action, number, oid: (
+        fault(request, "FEATURE_UNAVAILABLE", action, status=400) if action == "init" else None
+    )
+    mirror.api.upload_file("owner/repo", "model", data, "weights.bin", disable_tqdm=True)
+    actions = [a for a, _, r, _ in mirror.requests if "/blobs/" in r.url]
+    assert actions == ["status", "init", ""]
+    assert not mirror.parts and mirror.states[sha]["done"]
+    assert mirror.commits[0]["sha256"] == sha
+
+
 def test_auto_mode_never_falls_back_after_a_part_was_sent(mirror, monkeypatch):
     monkeypatch.setattr(constants, "UPLOAD_MULTIPART_MODE", "auto")
     mirror.add(payload())

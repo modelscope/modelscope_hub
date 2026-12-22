@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 
 from .._aigc_weights import preupload_aigc_weights
 from .._multipart_config import MultipartSettings
+from .._multipart_protocol import MultipartFallbackError
 from ..api import HubApi
 from ..constants import RepoType, Visibility
 from ..errors import (
@@ -108,13 +109,16 @@ def _preupload_aigc_weights(api: HubApi, aigc_model: Any, token: str | None) -> 
     endpoint = api._config.endpoint
     if MultipartSettings.load(api.legacy.endpoint).mode != "off":
         path = getattr(aigc_model, "target_file", None) or aigc_model.model_path
-        preupload_aigc_weights(
-            path,
-            sha256=aigc_model.weight_sha256,
-            size=aigc_model.weight_size,
-            client=api.legacy,
-        )
-        return
+        try:
+            preupload_aigc_weights(
+                path,
+                sha256=aigc_model.weight_sha256,
+                size=aigc_model.weight_size,
+                client=api.legacy,
+            )
+            return
+        except MultipartFallbackError:
+            logger.warning("Multipart weight upload is unavailable; using the legacy pre-upload instead.")
     aigc_model.preupload_weights(cookies=cookies, headers={}, endpoint=endpoint)
 
 

@@ -111,6 +111,7 @@ class MultipartUploader:
         self._allow_init = True
         self._attempts: dict[tuple[int, int], int] = {}
         self._initializations = 0
+        self._admitted_init = False
         self._token_refreshes = 0
         self._rounds = 0
         self._actions = 0
@@ -294,6 +295,7 @@ class MultipartUploader:
                 # Persist an admitted init's token before observing cancellation.
                 if plan is not None:
                     self._adopt(plan, explicit_init=True)
+                    self._admitted_init = True
                 return plan
             except MultipartFaultError as fault:
                 if fault.name != "CAPACITY_LIMIT" or attempt == UPLOAD_BLOB_MAX_ATTEMPTS:
@@ -450,7 +452,8 @@ class MultipartUploader:
                 self.settings.mode == "auto"
                 and self._allow_init
                 and self.part_requests == 0
-                and self._initializations == 0
+                and not self._admitted_init
+                and self._initializations <= 1
             ):
                 raise MultipartFallbackError(
                     "Multipart is unavailable; the ordinary blob upload is used instead."
