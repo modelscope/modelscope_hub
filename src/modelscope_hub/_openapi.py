@@ -1616,7 +1616,8 @@ class OpenAPIClient:
         unknown = sorted(set(body) - allowed)
         if unknown:
             raise InvalidParameter(f"Unsupported create Agent-IDP field(s): {', '.join(unknown)}.")
-        if not isinstance(body.get("agent_name"), str) or not body["agent_name"].strip():
+        agent_name = body.get("agent_name")
+        if not isinstance(agent_name, str) or not agent_name.strip():
             raise InvalidParameter("agent_name must be a non-empty string.")
         body["public_key"] = self._validate_agent_public_jwk(body.get("public_key"))
         if "key_alg_type" in body and body["key_alg_type"] != "Ed25519":
