@@ -106,6 +106,9 @@ def spec(revision: str = "v1.0.0") -> PluginSpec:
 def _clean_env(monkeypatch):
     monkeypatch.setattr(constants, "AGENT_PLUGIN_TRUSTED_OWNERS", frozenset({TRUSTED, "modelscope"}))
     monkeypatch.delenv(constants.ENV_AGENT_PLUGIN_REPO, raising=False)
+    # This file tests the plugin path; pin the engine so a locally installed
+    # polyweaver cannot intercept (the poly dispatch has its own test file).
+    monkeypatch.setenv(constants.ENV_AGENT_ENGINE, "plugin")
     yield
     sys.modules.pop("cli_fake_plugin", None)
 
@@ -318,6 +321,70 @@ def test_quiet_suppresses_all_hub_output(monkeypatch):
     code, out, _ = run_cli([*MINIMAL, "-q"])
     assert code == 0
     assert out == ""
+
+
+def test_poly_engine_reports_itself(monkeypatch):
+    """A poly-handled install has no plugin block; the engine line is the only
+    thing telling the user no remote code ran."""
+    monkeypatch.setenv(constants.ENV_AGENT_ENGINE, "auto")
+    result = type("R", (), {"ok": True, "root": "/tmp/ws"})()
+    monkeypatch.setattr(
+        "modelscope_hub.cli.agent.install_agent",
+        lambda *a, **k: outcome(ok=True, operation="poly_download", result=result),
+    )
+    code, out, _ = run_cli(["agent", "install", "-r", AGENT_REPO])
+    assert code == 0
+    assert "engine: polyweaver" in out
+    assert f"Installed {AGENT_REPO}" in out
+
+    code, out, _ = run_cli(["agent", "install", "-r", AGENT_REPO, "-q"])
+    assert code == 0
+    assert out == ""
+
+
+def test_dry_run_reports_plan_not_installed(monkeypatch):
+    """A dry run writes nothing on either engine; "Installed" would claim a
+    change that did not happen."""
+    monkeypatch.setenv(constants.ENV_AGENT_ENGINE, "auto")
+    result = type("R", (), {"ok": True, "root": "/tmp/ws"})()
+    monkeypatch.setattr(
+        "modelscope_hub.cli.agent.install_agent",
+        lambda *a, **k: outcome(ok=True, operation="poly_download", result=result),
+    )
+    code, out, _ = run_cli(["agent", "install", "-r", AGENT_REPO, "--dry-run"])
+    assert code == 0
+    assert "[dry-run] would install" in out
+    assert "/tmp/ws" in out
+    assert "Installed" not in out
+
+    # root unknown (no --local-dir): still no "Installed" claim
+    monkeypatch.setattr(
+        "modelscope_hub.cli.agent.install_agent",
+        lambda *a, **k: outcome(ok=True, operation="poly_download", result=None),
+    )
+    code, out, _ = run_cli(["agent", "install", "-r", AGENT_REPO, "--dry-run"])
+    assert code == 0
+    assert "[dry-run] would install" in out
+    assert "Installed" not in out
+
+    # plugin path: same contract, and fetch_raw keeps its own verb
+    monkeypatch.setattr(
+        "modelscope_hub.cli.agent.install_agent",
+        lambda *a, **k: outcome(ok=True, operation="install", plugin=spec(), result=result),
+    )
+    code, out, _ = run_cli(["agent", "install", "-r", AGENT_REPO, "--plugin-repo", PLUGIN_REPO, "--dry-run"])
+    assert code == 0
+    assert "[dry-run] would install" in out
+    assert "Installed" not in out
+
+    monkeypatch.setattr(
+        "modelscope_hub.cli.agent.install_agent",
+        lambda *a, **k: outcome(ok=True, operation="fetch_raw", plugin=spec(), result=result),
+    )
+    code, out, _ = run_cli(["agent", "install", "-r", AGENT_REPO, "--plugin-repo", PLUGIN_REPO, "--dry-run"])
+    assert code == 0
+    assert "[dry-run] would fetch" in out
+    assert "Fetched" not in out
 
 
 @pytest.mark.parametrize("plugin_code", [1, 3, 6])
