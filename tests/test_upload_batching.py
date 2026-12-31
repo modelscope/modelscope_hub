@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -534,12 +535,92 @@ def test_tracker_path_keeps_resume_state_outside_the_uploaded_tree(tmp_path: Pat
     assert json.loads(cache_path.read_text(encoding="utf-8"))["repo_id"] == "owner/repo"
 
 
+def test_resume_restores_deleted_or_replaced_files_only(tmp_path: Path) -> None:
+    manager, client = _make_manager()
+    for name in ["deleted.json", "replaced.json", "unchanged.json"]:
+        (tmp_path / name).write_bytes(b"hello")
+
+    def upload() -> None:
+        manager.upload_folder(
+            repo_id="owner/repo",
+            repo_type="dataset",
+            revision="dev",
+            folder_path=tmp_path,
+            path_in_repo="data",
+            use_cache=True,
+            disable_tqdm=True,
+        )
+
+    upload()
+    client.list_repo_files.assert_not_called()
+    client.reset_mock()
+    digest = hashlib.sha256(b"hello").hexdigest()
+    client.list_repo_files.return_value = [
+        {"Path": "data/unchanged.json", "Sha256": digest},
+        {"Path": "data/replaced.json", "Sha256": hashlib.sha256(b"other").hexdigest()},
+        {"Path": "other/deleted.json", "Sha256": digest},
+    ]
+    upload()
+
+    client.list_repo_files.assert_called_once_with(
+        repo_id="owner/repo", repo_type="dataset", revision="dev", recursive=True
+    )
+    client.create_commit.assert_called_once()
+    operations = client.create_commit.call_args.kwargs["operations"]
+    assert [op["path"] for op in operations] == ["data/deleted.json", "data/replaced.json"]
+
+
+def test_sync_uploads_a_locally_restored_file(tmp_path: Path) -> None:
+    manager, client = _make_manager()
+    folder = tmp_path / "data"
+    folder.mkdir()
+    (folder / "a.json").write_bytes(b"hello")
+    (folder / "b.json").write_bytes(b"world")
+    remote: dict[str, str] = {}
+
+    def commit(*, operations, **kwargs):
+        for op in operations:
+            if op["action"] == "delete":
+                del remote[op["path"]]
+            else:
+                remote[op["path"]] = hashlib.sha256((folder / op["path"]).read_bytes()).hexdigest()
+        return {"ok": True}
+
+    def sync() -> None:
+        manager.upload_folder(
+            repo_id="owner/repo", repo_type="model", folder_path=folder, sync_remote_repo=True, disable_tqdm=True
+        )
+
+    client.create_commit.side_effect = commit
+    client.list_repo_files.side_effect = lambda **kwargs: [{"path": p, "sha256": h} for p, h in remote.items()]
+    sync()
+    (folder / "a.json").rename(tmp_path / "backup")
+    sync()
+    assert set(remote) == {"b.json"}
+    (tmp_path / "backup").rename(folder / "a.json")
+    sync()
+    assert set(remote) == {"a.json", "b.json"}
+    assert client.create_commit.call_count == 3
+
+
+def test_failed_listing_does_not_report_cached_success_or_sync(tmp_path: Path) -> None:
+    manager, client = _make_manager()
+    (tmp_path / "a.json").write_bytes(b"hello")
+    manager.upload_folder(repo_id="owner/repo", repo_type="model", folder_path=tmp_path, disable_tqdm=True)
+    client.reset_mock()
+    client.list_repo_files.side_effect = NetworkError("listing failed")
+    with pytest.raises(NetworkError, match="listing failed"):
+        manager.upload_folder(repo_id="owner/repo", repo_type="model", folder_path=tmp_path, disable_tqdm=True)
+    client.create_commit.assert_not_called()
+
+
 def test_external_tracker_lets_a_second_run_skip_committed_files(tmp_path: Path) -> None:
     manager, client = _make_manager()
     staging = tmp_path / "staging"
     staging.mkdir()
     (staging / "README.md").write_bytes(b"hello")
     cache_path = tmp_path / "upload.json"
+    client.list_repo_files.return_value = [{"Path": "README.md", "Sha256": hashlib.sha256(b"hello").hexdigest()}]
 
     for _ in range(2):
         manager.upload_folder(
@@ -580,6 +661,7 @@ def test_resume_replans_only_pending_files_into_compact_batches(tmp_path: Path, 
             pending.append(path.name)
             tracker.mark_failed(path.name, stat.st_mtime, stat.st_size, error_type="commit_permanent")
     tracker.save()
+    client.list_repo_files.return_value = [{"path": f"file-{i}.txt", "sha256": f"{i:064x}"} for i in range(8)]
 
     manager.upload_folder(
         repo_id="owner/repo",

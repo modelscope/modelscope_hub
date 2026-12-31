@@ -1163,7 +1163,7 @@ Token is persisted locally after `ms-hub login` and auto-loaded in subsequent se
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MODELSCOPE_UPLOAD_MAX_CONCURRENT_WORKERS` | `min(8, cpu+4)` | Default parallel worker threads |
-| `MODELSCOPE_UPLOAD_CACHE_ENABLED` | `true` | Enable resumable upload cache; only committed files are skipped on a later run |
+| `MODELSCOPE_UPLOAD_CACHE_ENABLED` | `true` | Reuse local hashes. On a committed cache hit, list the target revision once and skip only paths whose remote SHA-256 matches the cached hash. A listing error stops the upload |
 | `MODELSCOPE_UPLOAD_IGNORE_FILE_PATTERN` | — | File pattern excluded by legacy `push_to_hub` uploads |
 | `MODELSCOPE_UPLOAD_MAX_FILE_SIZE_MB` | `102400` | Advisory single-file warning threshold (MB); uploads continue above it |
 | `MODELSCOPE_UPLOAD_MAX_FILE_COUNT` | `100000` | Advisory total file-count warning threshold; uploads continue above it |

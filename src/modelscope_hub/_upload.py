@@ -563,13 +563,13 @@ class UploadTracker:
         return entry.get("status") if entry else None
 
     def begin_attempt(self, rel_path: str, mtime: float, size: int) -> None:
-        """Clear stale failure metadata when a later run retries a file."""
+        """Keep the cached hash but clear stale status before retrying a file."""
         key = self._make_key(rel_path, mtime, size)
         with self._lock:
             entry = self._files.get(key)
-            if entry is None or entry.get("status") == FileStatus.COMMITTED:
+            if entry is None:
                 return
-            if entry.get("status") == FileStatus.FAILED:
+            if entry.get("status") in (FileStatus.FAILED, FileStatus.COMMITTED):
                 entry.pop("status", None)
             entry.pop("error_type", None)
             self._dirty = True
@@ -1254,21 +1254,31 @@ class UploadManager:
             tracker = NullTracker()
 
         pending_files: list[tuple[str, str]] = []
+        remote_hashes: dict[str, str | None] | None = None
         skipped_count = 0
         for file_path_in_repo, file_path in sorted_files:
             try:
                 st = os.stat(file_path)
-                if tracker.is_committed(file_path_in_repo, st.st_mtime, st.st_size):
-                    skipped_count += 1
-                    continue
-                tracker.begin_attempt(file_path_in_repo, st.st_mtime, st.st_size)
             except OSError as e:
                 logger.warning(
                     "Cannot stat file %s, will re-upload: %s",
                     file_path_in_repo,
                     e,
                 )
+            else:
+                if tracker.is_committed(file_path_in_repo, st.st_mtime, st.st_size):
+                    # A previous commit may have been deleted (including by --sync)
+                    # or overwritten. Fetch the target only once, and only on a cache hit.
+                    if remote_hashes is None:
+                        remote_hashes = dict(self._remote_files(repo_id, repo_type, revision))
+                    cached = tracker.get_hash(file_path_in_repo, st.st_mtime, st.st_size)
+                    remote_hash = remote_hashes.get(file_path_in_repo)
+                    if cached and remote_hash and cached["file_hash"] == remote_hash:
+                        skipped_count += 1
+                        continue
+                tracker.begin_attempt(file_path_in_repo, st.st_mtime, st.st_size)
             pending_files.append((file_path_in_repo, file_path))
+        del remote_hashes
         tracker.save()
         if execution is not None and not any(
             _upload_mode(path, file_sizes.get(local, 0), repo_type) == "lfs"
@@ -1958,6 +1968,15 @@ class UploadManager:
     # ------------------------------------------------------------------
     # Internal: remote orphan detection and deletion
     # ------------------------------------------------------------------
+    def _remote_files(self, repo_id: str, repo_type: str, revision: str) -> Iterator[tuple[str, str | None]]:
+        items = self._client.list_repo_files(repo_id=repo_id, repo_type=repo_type, revision=revision, recursive=True)
+        for item in items:
+            if (item.get("Type") or item.get("type")) == "tree":
+                continue
+            path = item.get("Path") or item.get("path") or item.get("Name")
+            if path:
+                yield path, item.get("Sha256") or item.get("sha256")
+
     def _compute_remote_orphans(
         self,
         repo_id: str,
@@ -1972,22 +1991,7 @@ class UploadManager:
         Returns a list of remote file paths to delete.
         """
         logger.info("Sync: fetching remote file list for orphan detection ...")
-        raw_items = self._client.list_repo_files(
-            repo_id=repo_id,
-            repo_type=repo_type,
-            revision=revision,
-            recursive=True,
-        )
-
-        remote_paths: list[str] = []
-        for item in raw_items:
-            item_type = item.get("Type") or item.get("type") or "blob"
-            if item_type == "tree":
-                continue
-            path = item.get("Path") or item.get("path") or item.get("Name") or ""
-            if not path:
-                continue
-            remote_paths.append(path)
+        remote_paths = [path for path, _ in self._remote_files(repo_id, repo_type, revision)]
 
         # Filter by prefix scope
         if path_in_repo_prefix:
